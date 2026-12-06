@@ -91,7 +91,7 @@ jobs:
           retention-days: 7
       - uses: docker/setup-buildx-action@v3
       - name: Build the Docker image (not pushed)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: dist/Dockerfile
