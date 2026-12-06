@@ -89,7 +89,7 @@ jobs:
           name: kestrel-x86_64-linux-musl
           path: target/x86_64-unknown-linux-musl/release/kestrel
           retention-days: 7
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - name: Build the Docker image (not pushed)
         uses: docker/build-push-action@v6
         with:
