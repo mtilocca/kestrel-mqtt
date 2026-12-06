@@ -84,7 +84,7 @@ jobs:
           ls -l "$BIN"
           "$BIN" broker version
           "$BIN" broker check-config --config dist/kestrel.toml > /dev/null
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: kestrel-x86_64-linux-musl
           path: target/x86_64-unknown-linux-musl/release/kestrel

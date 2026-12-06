@@ -53,7 +53,7 @@ jobs:
           tests/e2e/run.sh smoke integration
           tests/e2e/.venv/bin/python tests/e2e/e2e_scenario.py --seconds "${{ github.event.inputs.soak_seconds || '300' }}"
       # On failure, keep the broker logs (the tests leave them in /tmp).
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: e2e-broker-logs
