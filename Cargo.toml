@@ -28,7 +28,7 @@ proptest = "1.11.0"
 kestrel-codec = { path = "crates/kestrel-codec", version = "0.1.0" }
 kestrel-core = { path = "crates/kestrel-core", version = "0.1.0" }
 # OS randomness for assigned client ids (C1); 0.3 is already in the tree.
-getrandom = { version = "0.3.4", default-features = false }
+getrandom = { version = "0.4.3", default-features = false }
 kestrel-session = { path = "crates/kestrel-session", version = "0.1.0" }
 tokio = { version = "1.54.1", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
