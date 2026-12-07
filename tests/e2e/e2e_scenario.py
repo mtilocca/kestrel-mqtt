@@ -216,14 +216,16 @@ def main() -> int:
     commands = 0
     t0 = time.monotonic()
     dropped_at = t0 + args.seconds / 3
-    back_at = t0 + 2 * args.seconds / 3
+    # The outage must fit the session queue (default 1,000 messages, newest
+    # dropped, ADR-031): 2 s at up to 400 readings/s, however long the soak.
+    back_at = dropped_at + min(args.seconds / 3, 2.0)
     dash_down = False
     peak_rss = rss_start or 0
     while time.monotonic() - t0 < args.seconds:
         now = time.monotonic()
         if not dash_down and now > dropped_at:
-            received += dash.messages
             dash.disconnect()  # e.g. the dashboard host reboots
+            received += dash.messages  # after: nothing more can arrive
             dash_down = True
         if dash_down and dash is not None and now > back_at:
             # While it's away, someone with the dashboard's password tries to

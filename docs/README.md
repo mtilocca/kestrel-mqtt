@@ -36,6 +36,7 @@ secure by default".
 | 13 | [Phase 5 plan](13-phase-5-plan.md) | `kestrel` CLI, config file, logging (Q11: stderr), graceful shutdown, `kestrel-client` (embedded SDK core): exit criteria and work split |
 | 14 | [Phase 6 plan](14-phase-6-plan.md) | security: TLS (ring), mTLS + CRL, Argon2id passwords, ACLs on every path, first-run dev credentials, hot reload, then the 0.1.0 release: exit criteria and work split |
 | 15 | [Release 0.1.0 plan](15-release-0.1.0-plan.md) | first public release: packages (tarballs, Docker, .deb, crates.io), cosign signing, crate renames, polish, work split |
+| 16 | [Release 0.2.0 plan](16-release-0.2.0-plan.md) | admin over `$CONTROL`, `$SYS` + Prometheus, benchmarks, WebSockets, bridging, embedded SDK (ESP32 + STM32): milestones and work split |
 | — | [Diagrams](diagrams/README.md) | All Mermaid diagrams: architecture, topic, codec, connections, router |
 
 ## How to use this handbook
