@@ -13,7 +13,8 @@ and gives devices the **embedded client SDK**. Roadmap: Phase 7 in
 | Q5 WebSockets | **Yes**: MQTT over WebSockets (subprotocol `mqtt`), TLS (`wss`) by default, same auth/ACL/limits as TCP |
 | Q10 bridging | **Yes**: Kestrel connects out to an upstream broker as an MQTT 5 client (reusing `kestrel-client`), forwards configured topic patterns in either direction, buffers within a byte budget while offline |
 | Metrics | `$SYS/kestrel/…` topics (ACL-restricted) + an optional **Prometheus** text endpoint behind a Cargo feature (loopback by default) |
-| Q17 SDK boards | **ESP32-C3/C6** (RISC-V), **ESP32-S3** (Xtensa), **STM32 F, H and U** families |
+| Q17 SDK targets | **ESP32-S3** (Xtensa); **STM32H753ZI** (Nucleo, on-board Ethernet), **STM32U** (Nucleo), **STM32F** chips. ESP32-C3/C6 (RISC-V) dropped from 0.2.0 (2026-12-12) |
+| `.deb` maintainer | stays the project's issues page: no personal email is published. Docs show downloading with `curl` |
 | Benchmark hardware | the user's **Arduino board (16 GB RAM, Linux)**, with Kestrel's memory capped by cgroups at 256 MB and 512 MB to mimic gateways; plus the same runs in Docker on the Mac for regression tracking |
 | Scope control | two tracks, five milestones, each merged and committed on its own; if one runs long, it moves to 0.3.0 rather than delaying the others |
 
@@ -25,7 +26,7 @@ and gives devices the **embedded client SDK**. Roadmap: Phase 7 in
 | M2 | **Admin** | `$CONTROL/kestrel/v1/<command>` with JSON request/response: `clients.list`, `clients.kick`, `sessions.list/delete`, `users.add/delete/list/passwd`, `acl.get/set`, `reload`, `stats`. Every change audited in the log. `kestrel admin` subcommands over TLS. Changes persist to the password file / config (atomic writes) | each command tested end to end over TLS with the admin role; a non-admin gets `0x87`; audit lines present |
 | M3 | **Benchmarks** | `kestrel bench`: N publishers / M subscribers, payload, QoS, rate, duration → throughput, p50/p99/p999 latency (HDR histogram), CPU, RSS. `docs/benchmarks.md` with numbers on the Arduino board (cgroup 256 MB / 512 MB) and Docker on the Mac; comparison run against Mosquitto on the same board | reproducible numbers recorded; memory stays inside the budget under the heaviest run |
 | M4 | **Connectivity** | WebSockets listener (`[listener.websocket]`, `wss` default, `allow_insecure_plain` for `ws`); bridge (`[[bridge]]`: remote address, TLS/CA/credentials or client cert, topic mappings with direction, QoS, prefix rewrite, store-and-forward budget, reconnect backoff; loop prevention); bridge state in `$SYS` | interop: MQTT.js over `wss`; bridge to Mosquitto and to a second Kestrel both ways, offline buffering, reconnect; no loops |
-| M5 | **Embedded SDK** | `kestrel-client` adapters: `embassy-net` (all boards), ESP-IDF / `esp-hal` networking; examples: ESP32-C3/C6 (esp-hal + embassy), ESP32-S3 (Xtensa toolchain via espup), STM32 F/H (embassy-stm32 + Ethernet), STM32U (Wi-Fi module or USB/Ethernet adapter: decided per board); TLS on device via `embedded-tls` where it fits, documented RAM/flash per example; CI builds every example target; hardware-in-the-loop by hand against a real Kestrel | each example builds in CI; each runs on the real board, connects over TLS with a password, publishes and subscribes; RAM/flash table published |
+| M5 | **Embedded SDK** | `kestrel-client` adapters: `embassy-net` (all boards), ESP-IDF / `esp-hal` networking; examples: ESP32-S3 (Xtensa toolchain via espup, esp-hal + embassy, Wi-Fi), STM32H753ZI (embassy-stm32 + Ethernet), STM32F (build target; board example if a board with a network is available), STM32U (network decided by the board's model); TLS on device via `embedded-tls` where it fits, documented RAM/flash per example; CI builds every example target; hardware-in-the-loop by hand against a real Kestrel | each example builds in CI; each runs on the real board, connects over TLS with a password, publishes and subscribes; RAM/flash table published |
 
 C API (`cbindgen` static library) stays for 0.3.0, so the SDK lands first for
 Rust firmware.
@@ -34,7 +35,7 @@ Rust firmware.
 
 | Step | Who | What |
 | --- | --- | --- |
-| 0 | me | contract: `$SYS` and `$CONTROL` topic/JSON schemas, `RouterStats` fields, config sections (`[sys]`, `[metrics]`, `[listener.websocket]`, `[[bridge]]`), ADR-071; you commit |
+| 0 | me | contract: `kestrel_broker::control` (`$CONTROL` commands and JSON types, the `Stats` type behind `$SYS` and Prometheus), config sections (§3a), ADR-071; you commit |
 | 1 | B | M1 Observability, then M2 Admin (broker side) |
 | 1 | A | M5 Embedded SDK (adapters, examples, CI targets) and `kestrel admin` client commands for M2 |
 | 2 | me | merge, tests, review of M1+M2 → you commit (release candidate milestone 1) |
@@ -45,18 +46,53 @@ Rust firmware.
 
 Reviews: one per merge point, critical/major only, one fix round (as before).
 
+**File ownership.** Writer A: `sdk/` (new: adapters and examples),
+`crates/kestrel-client/**`, `crates/kestrel-codec/**`, the client commands in
+`crates/kestrel-mqtt/src/cmd/` (`pub`, `sub`, `conn`, `health`, `bench`, the
+new remote `admin` subcommands). Writer B: `crates/kestrel-core/**`,
+`kestrel-session/**`, `kestrel-broker/**`, the rest of `kestrel-mqtt/**`
+(`broker`, config, `admin passwd`), `dist/**`, workflows. `control.rs` is the
+contract. ADRs: A from 072, B from 080.
+
+## 3a. Config sections (contract for Writer B)
+
+```toml
+[sys]                    # on by default
+enabled = true
+interval = "10s"         # at least 1s
+
+[metrics]                # absent = off; needs the `metrics` build feature
+bind = "127.0.0.1:9883"
+
+[acl]
+file = "/var/lib/kestrel/acl.toml"   # optional: editable over $CONTROL; excludes inline roles/users
+
+[listener.websocket]     # M4
+bind = "127.0.0.1:8884"
+path = "/mqtt"
+# allow_insecure_plain = true        # ws:// instead of wss://
+
+[[bridge]]               # M4; refined before M4 starts
+name = "cloud"
+address = "mqtt.example.com:8883"
+ca_file = "/etc/kestrel/cloud-ca.pem"
+username = "gateway-7"
+password_file = "/etc/kestrel/cloud.pw"
+buffer_bytes = "4MiB"
+topics = [ { pattern = "plant/+/telemetry", direction = "out", qos = 1, remote_prefix = "site-7/" } ]
+```
+
 ## 4. Known items carried into 0.2.0
 
 | Item | Where |
 | --- | --- |
 | docs.rs shows `kestrel-client` without its tokio adapter | `[package.metadata.docs.rs] all-features = true` (A) |
-| `.deb` maintainer field is a placeholder | you decide an address; B updates `[package.metadata.deb]` |
 | Phase 6 review minors (docs/14 §7b): dummy hash parameters, `[auth]` not reloaded on SIGHUP, shared name space for cert/password users, anonymous clients share an owner, state dir not re-checked | B, alongside M2 (the admin `reload` touches the same code) |
 | Phase 5 minors (docs/13 §7): sub stdout blocking, adapter deadlock note, `max_transmit_buffer`, zero options, `KESTREL_LOG` filters | A with M5 (client core) |
 | DDS research (2026-12-01): recommendation dust_dds/RustDDS behind a backend trait, spike in Phase 10.1 | me: record in docs/08 + Q7 notes |
 
 ## 5. What I need from you, later
 
-- The exact STM32 board models (e.g. Nucleo-F429ZI, Nucleo-H743ZI, B-U585I-IOT02A) and which network each uses.
+- The exact STM32U Nucleo model and how it gets on a network (most have no Ethernet or Wi-Fi: an add-on module or USB networking), and which STM32F board you have, if any.
 - For M3: SSH access isn't needed; I'll hand you a script to run on the Arduino board and paste back the output (plus `uname -m`, `lscpu`, `free -h`).
 - For M4: an upstream broker to bridge to in the interop test (a local Mosquitto is enough; a cloud account is optional).

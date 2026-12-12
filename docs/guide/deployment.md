@@ -7,8 +7,12 @@ first ([security.md](security.md)).
 ## Debian, Ubuntu, Raspberry Pi OS (`.deb`)
 
 ```sh
+curl -LO https://github.com/mtilocca/kestrel-mqtt/releases/download/v0.1.0/kestrel_0.1.0-1_arm64.deb
 sudo apt install ./kestrel_0.1.0-1_arm64.deb
 ```
+
+Pick `amd64`, `arm64` or `armhf` (`dpkg --print-architecture` tells you).
+There is no APT repository yet, so upgrades are downloaded the same way.
 
 The package installs:
 

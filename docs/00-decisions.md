@@ -1795,6 +1795,36 @@ mark as *Superseded* instead.
   the whole pipeline first. What only GitHub can prove: OIDC signing,
   attestations, the GHCR push and crates.io Trusted Publishing.
 
+### ADR-071 — 0.2.0: admin over `$CONTROL`, `$SYS`/Prometheus, WebSockets, bridge (answers Q2, Q5, Q10, Q17)
+- **Context:** Phase 7 and the embedded SDK; decided with the user
+  (2026-12-01 and 2026-12-12), plan in
+  [16-release-0.2.0-plan.md](16-release-0.2.0-plan.md).
+- **Decision:**
+  - **Q2 admin:** MQTT 5 request/response on `$CONTROL/kestrel/v1/<command>`
+    with JSON payloads (types in `kestrel_broker::control`). Authorised by
+    the ACL like any publish (`admin` role; finer grants per command group
+    are possible). The broker handles these messages itself: never routed,
+    retained, queued or logged with their payload. The Response Topic must be
+    `…/reply/<own client id>` and the reply goes to that connection only, so
+    a request can't be used to push data to someone else. Lists are paged
+    (at most 500 items). Changes are audited in the log.
+  - **What admin can change:** the password file (atomic writes, as `kestrel
+    admin passwd` does) and, only when `acl.file` names a separate ACL file,
+    the ACL. An ACL inline in the main config is read-only over `$CONTROL`:
+    the broker never rewrites the operator's configuration.
+  - **`$SYS/kestrel/…`:** retained, refreshed every `sys.interval` (10 s),
+    readable only by `admin` or an explicit rule. One `Stats` type feeds
+    `$SYS`, the `stats` command and Prometheus.
+  - **Prometheus:** Cargo feature `metrics`; off unless `[metrics]` is
+    configured; loopback by default.
+  - **Q5 WebSockets:** `[listener.websocket]`, `wss` by default, subprotocol
+    `mqtt`, the same authentication, ACLs and limits as TCP.
+  - **Q10 bridge:** `[[bridge]]`, Kestrel as an MQTT 5 client of the upstream
+    broker (reusing `kestrel-client`), TLS, topic mappings per direction,
+    store-and-forward within a byte budget, loop prevention.
+  - **Q17 SDK targets:** ESP32-S3; STM32H753ZI (Nucleo), STM32U (Nucleo) and
+    STM32F chips.
+
 ---
 
 ## Open questions (to answer when we reach the phase)
@@ -1804,17 +1834,17 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 | ID | Question | Needed by | Notes |
 |----|----------|-----------|-------|
 | ~~Q1~~ | ~~musl or glibc~~ | — | **Closed:** static musl for tarballs, Docker and `.deb` (ADR-069). |
-| Q2 | **Admin API transport**: MQTT control topics (`$CONTROL/...`, Mosquitto dynsec style) vs. Unix domain socket vs. local HTTP? | Phase 7 | Recommendation: MQTT control topics — reuses auth/TLS/ACL, zero extra deps. |
+| ~~Q2~~ | ~~Admin API transport~~ | — | **Closed:** MQTT `$CONTROL` topics (ADR-071). |
 | ~~Q3~~ | ~~rustls crypto provider~~ | — | **Closed:** `ring` (ADR-056). |
 | ~~Q4~~ | ~~Certificate revocation~~ | — | **Closed:** CRL files, reloaded on SIGHUP (ADR-057). |
-| Q5 | Do you need **MQTT over WebSockets** (browser dashboards)? | Phase 7+ | Adds `tokio-tungstenite`. |
+| ~~Q5~~ | ~~MQTT over WebSockets~~ | — | **Closed:** yes, in 0.2.0 (ADR-071). |
 | Q6 | **Persistence backend**: `redb`, `fjall`, or a custom append-only log? Flash type (eMMC, SD, raw NAND/UBIFS)? | Phase 9 | Drives write-amplification strategy. |
 | Q7 | **DDS library**: `hdds`, `rustdds` or `dust_dds`? Does it support dynamic types in Rust, armv7, our `cargo deny` policy? Interop with ROS 2? | Phase 10.1 spike (can run earlier) | Scope decided in ADR-027 (MQTT ↔ DDS bridge); candidate `hdds`. See [08](08-future-protocols.md) §3. |
 | ~~Q8~~ | ~~AMQP version~~ | — | **Closed:** AMQP dropped (ADR-027). |
 | Q9 | Is there a **real product / device** this will ship in (affects CRA classification, support period)? | Phase 8 | |
-| Q10 | Should the broker support **bridging** to an upstream cloud broker (edge → cloud)? | Phase 7+ | Very common on gateways. |
+| ~~Q10~~ | ~~Bridging~~ | — | **Closed:** yes, in 0.2.0 (ADR-071). |
 | ~~Q11~~ | ~~Logging target on device~~ | — | **Closed:** stderr only, text or JSON (ADR-051). |
 | ~~Q12~~ | ~~Project name availability~~ | — | **Closed:** `kestrel-*` crates free except `kestrel-cli`; binary crate published as `kestrel-mqtt` (ADR-069). |
 | ~~Q15~~ | ~~Registries~~ | — | **Closed for 0.1.0:** GHCR only; APT repository at 1.0 (ADR-069). |
 | ~~Q16~~ | ~~MSRV~~ | — | **Closed:** 1.88, raised only when a dependency or security fix requires it (ADR-069). |
-| Q17 | **First SDK boards**: which ESP32 variant (S3? RISC-V C3?) and which STM32 family? | Phase 5 (core) / after 0.1.0 (examples) | The boards you actually ship. |
+| ~~Q17~~ | ~~First SDK boards~~ | — | **Closed:** ESP32-S3, STM32 F / H753 / U (ADR-071). |

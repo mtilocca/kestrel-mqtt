@@ -21,6 +21,7 @@
 
 pub mod authn;
 pub mod bind;
+pub mod control;
 pub mod limits;
 pub mod password;
 pub mod tls;

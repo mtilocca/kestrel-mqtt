@@ -43,6 +43,8 @@ clap = { version = "4.6.10", default-features = false }
 clap_complete = { version = "4.6.12", default-features = false }
 anyhow = { version = "1.0.105", default-features = false }
 serde = { version = "1.0.229", default-features = false }
+# 0.2.0: the $CONTROL admin protocol is JSON (ADR-071).
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
 toml = { version = "1.2.3", default-features = false }
 # Phase 6: security (docs/14-phase-6-plan.md). TLS through rustls with the
 # `ring` crypto provider (ADR-056: no cmake for armv7 builds, only `cc`,

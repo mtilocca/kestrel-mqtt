@@ -30,6 +30,9 @@ secrecy = { workspace = true }
 zeroize = { workspace = true }
 subtle = { workspace = true }
 arc-swap = { workspace = true }
+# 0.2.0: the admin protocol types (src/control.rs, ADR-071).
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true }
 kestrel-codec.workspace = true
 # OS randomness for the dummy password hash (ADR-065).
 getrandom = { workspace = true, features = ["std"] }
