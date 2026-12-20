@@ -25,6 +25,8 @@ mod client_id;
 mod codec;
 mod config;
 mod connection;
+mod control;
+mod counters;
 mod inflight;
 mod session;
 
@@ -33,3 +35,5 @@ pub use budget::{HandshakeLimit, ReadBudget};
 pub use codec::{MqttCodec, ReadError, WriteError};
 pub use config::ConnectionConfig;
 pub use connection::{Closed, for_log, handle_connection, handle_connection_with_peer};
+pub use control::{ControlFuture, ControlHandler, ControlRequest};
+pub use counters::{Counter, Counters};

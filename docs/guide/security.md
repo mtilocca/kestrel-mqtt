@@ -48,18 +48,34 @@ certificate has expired.
 
 ## 2. Users and passwords
 
+The password file lives in `/var/lib/kestrel`, the service's own state
+directory, **not** in `/etc/kestrel`: under the systemd unit `/etc/kestrel` is
+read-only, and the broker must be able to write the file when you add or
+delete users over `$CONTROL` (`kestrel admin users ...`). The state directory
+belongs to the `kestrel` user, so run the commands as that user:
+
 ```sh
-sudo kestrel admin passwd add sensor-7 -f /etc/kestrel/passwd
-printf '%s\n' "$PASSWORD" | sudo kestrel admin passwd add grafana --password-stdin -f /etc/kestrel/passwd
-sudo kestrel admin passwd list -f /etc/kestrel/passwd
-sudo kestrel admin passwd delete sensor-7 -f /etc/kestrel/passwd
+sudo -u kestrel kestrel admin passwd add sensor-7 -f /var/lib/kestrel/passwd
+printf '%s\n' "$PASSWORD" | sudo -u kestrel kestrel admin passwd add grafana --password-stdin -f /var/lib/kestrel/passwd
+sudo -u kestrel kestrel admin passwd list -f /var/lib/kestrel/passwd
+sudo -u kestrel kestrel admin passwd delete sensor-7 -f /var/lib/kestrel/passwd
 sudo systemctl reload kestrel
 ```
 
 ```toml
 [auth]
-password_file = "/etc/kestrel/passwd"
+password_file = "/var/lib/kestrel/passwd"
 ```
+
+**While the broker runs, change users with `kestrel admin users …` (over
+`$CONTROL`), not with `kestrel admin passwd`.** The broker serialises its own
+writes to the password file, but the offline `admin passwd` command takes no
+lock shared with it: if both write at once, one change can be lost. Use
+`admin passwd` for initial setup or while the broker is stopped. A user
+deleted, or given a new password, over `$CONTROL` is disconnected at once
+(`0x98`); a deleted user's stored sessions are removed too. After editing the
+file by hand and reloading, existing connections of a removed user stay until
+they end.
 
 `add` asks for the password twice (or reads one line with
 `--password-stdin`); `reload` is the same as `kill -HUP <pid>`. The file holds Argon2id hashes (OWASP parameters: 19 MiB, 2 passes), never
@@ -82,6 +98,21 @@ kestrel pub -H gateway.local --cafile ca.pem -u sensor-7 -P '…' -t devices/sen
 
 A refused QoS 1 publish exits non-zero with `0x87 Not authorized`, and the
 broker logs the user and the topic.
+
+To change the rules while the broker runs (`kestrel admin acl set …`), keep
+them in their own file in the service's state directory, for the same reason
+as the password file (`/etc/kestrel` is read-only for the service):
+
+```toml
+[acl]
+file = "/var/lib/kestrel/acl.toml"
+```
+
+The file holds the same keys as the `[acl]` table, without the `acl.` prefix.
+Create it as the service user, so the broker can write it:
+`sudo -u kestrel install -m 0600 /dev/null /var/lib/kestrel/acl.toml`. Rules
+kept inline in `kestrel.toml` still work; they just can't be changed over
+`$CONTROL`.
 
 ## 4. Client certificates (mTLS)
 
@@ -107,7 +138,23 @@ a device can only connect with the client id written in its certificate.
 | `auth.allow_insecure_anonymous = true` | tests; give anonymous clients a narrow role in `acl.anonymous_roles` |
 | `tls.allow_insecure_dev_credentials = true` | the development certificate on a non-loopback address (the Docker image does this so `docker run` works; use your own certificate in production) |
 
-Each one logs a warning at every start.
+Each one logs a warning at every start. (`persistence.enabled = false` is
+not insecure, but it makes the broker forget everything at a restart; it
+logs a warning too.)
+
+## 6. Data on disk
+
+With [persistence](configuration.md#persistence) on (the default), the state
+directory holds `kestrel.redb`: **retained messages, queued messages and
+Will messages in clear text**, plus session owners and subscriptions. Its
+protection is the file system: the file is created `0600` and the state
+directory `0700` (owned by the `kestrel` user under systemd, `0700` for user
+10001 in the Docker image); the broker tightens the mode of an existing file
+at every start. It is **not encrypted**: use full-disk encryption (LUKS,
+dm-crypt, an encrypted volume) if someone may get hold of the device or its
+backups. Passwords are never in it (only the password file has them, hashed).
+If payloads are too sensitive for any disk, set `persistence.enabled = false`
+(nothing survives a restart then) or put `state_dir` on a `tmpfs`.
 
 ## Verifying a download
 
@@ -135,13 +182,13 @@ sha256sum --ignore-missing -c SHA256SUMS
 Or, with the GitHub CLI, check one file's build provenance:
 
 ```sh
-gh attestation verify kestrel_0.1.0-1_arm64.deb --repo mtilocca/kestrel-mqtt
+gh attestation verify kestrel_0.2.0-1_arm64.deb --repo mtilocca/kestrel-mqtt
 ```
 
 And the Docker image:
 
 ```sh
-cosign verify ghcr.io/mtilocca/kestrel-mqtt:0.1.0 \
+cosign verify ghcr.io/mtilocca/kestrel-mqtt:0.2.0 \
   --certificate-identity-regexp '^https://github\.com/mtilocca/kestrel-mqtt/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```

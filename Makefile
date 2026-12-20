@@ -8,7 +8,7 @@ lint:
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 test:
-	cargo nextest run --workspace --no-tests=pass
+	cargo nextest run --workspace --all-features --no-tests=pass
 	cargo test --workspace --doc
 
 deny:

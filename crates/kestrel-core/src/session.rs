@@ -28,6 +28,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use kestrel_codec::SubscriptionOptions;
 use kestrel_topic::TopicFilter;
 
 use crate::auth::Principal;
@@ -71,13 +72,21 @@ impl Pending {
     }
 }
 
+/// What a session remembers about one subscription besides its filter:
+/// enough to write it to disk (the routing tree has the same values).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SubMeta {
+    pub(crate) options: SubscriptionOptions,
+    pub(crate) identifier: Option<u32>,
+}
+
 /// Everything the broker keeps about one client id.
 #[derive(Debug)]
 pub struct StoredSession {
-    /// The client's subscription filters (full filter, `$share/...` included),
-    /// to enforce the per-client cap and to remove its tree entries without
-    /// scanning the tree.
-    pub(crate) filters: HashSet<TopicFilter>,
+    /// The client's subscription filters (full filter, `$share/...` included)
+    /// with their options, to enforce the per-client cap, to remove its tree
+    /// entries without scanning the tree, and to persist them (ADR-084).
+    pub(crate) filters: HashMap<TopicFilter, SubMeta>,
     /// Session Expiry Interval granted at the last connect, in seconds.
     /// 0 = the session ends with its connection.
     pub(crate) expiry_secs: u32,
@@ -102,7 +111,7 @@ impl StoredSession {
     pub(crate) fn new(expiry_secs: u32, owner: Principal) -> Self {
         Self {
             owner,
-            filters: HashSet::new(),
+            filters: HashMap::new(),
             expiry_secs,
             state: ConnectionState::default(),
             state_charges: Vec::new(),
@@ -181,12 +190,47 @@ pub trait SessionStore: Send {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    // --- Persistence (ADR-084): which sessions changed since the last flush.
+    // The defaults do nothing, so a store without a disk behind it ignores
+    // all of this.
+
+    /// Marks `client` as changed (something outside the store changed it,
+    /// e.g. its pending Will).
+    fn touch(&mut self, _client: &ClientId) {}
+    /// True if some session changed since the last [`take_changes`](Self::take_changes).
+    fn has_changes(&self) -> bool {
+        false
+    }
+    /// Called once after the stored sessions were loaded into the store:
+    /// whatever the file has and the store doesn't is to be deleted at the
+    /// first flush, and nothing else is pending.
+    fn settle(&mut self) {}
+    /// The changes since the last call, as `(to write, to delete)`: a
+    /// changed session that still exists with Session Expiry > 0 is written;
+    /// one that is gone (or no longer persistent) is deleted if it had been
+    /// written before.
+    fn take_changes(&mut self) -> (Vec<ClientId>, Vec<ClientId>) {
+        (Vec::new(), Vec::new())
+    }
+}
+
+/// Which sessions the disk has, and which changed since (only when
+/// persistence is on).
+#[derive(Debug, Default)]
+struct Tracking {
+    /// Changed since the last flush.
+    dirty: HashSet<ClientId>,
+    /// Have a record in the file (so a deletion must be written).
+    stored: HashSet<ClientId>,
 }
 
 /// Sessions in memory (a `HashMap`).
 #[derive(Debug, Default)]
 pub struct MemorySessionStore {
     sessions: HashMap<ClientId, StoredSession>,
+    /// `None` = no persistence: nothing is tracked.
+    tracking: Option<Tracking>,
 }
 
 impl MemorySessionStore {
@@ -194,6 +238,26 @@ impl MemorySessionStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty store that remembers which sessions changed, for the disk.
+    /// `in_file` are the client ids the file has records for: the ones
+    /// missing from the store afterwards are deleted at the first flush.
+    #[must_use]
+    pub fn tracking(in_file: Vec<ClientId>) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            tracking: Some(Tracking {
+                dirty: HashSet::new(),
+                stored: in_file.into_iter().collect(),
+            }),
+        }
+    }
+
+    fn mark(&mut self, client: &ClientId) {
+        if let Some(t) = &mut self.tracking {
+            t.dirty.insert(Arc::clone(client));
+        }
     }
 }
 
@@ -203,19 +267,62 @@ impl SessionStore for MemorySessionStore {
     }
 
     fn get_mut(&mut self, client: &ClientId) -> Option<&mut StoredSession> {
+        // Whoever asks for `&mut` is about to change it: mark it first
+        // (cheap: one `Arc` clone and a set insert).
+        if self.sessions.contains_key(client) {
+            self.mark(client);
+        }
         self.sessions.get_mut(client)
     }
 
     fn insert(&mut self, client: ClientId, session: StoredSession) {
+        self.mark(&client);
         self.sessions.insert(client, session);
     }
 
     fn remove(&mut self, client: &ClientId) -> Option<StoredSession> {
+        self.mark(client);
         self.sessions.remove(client)
     }
 
     fn len(&self) -> usize {
         self.sessions.len()
+    }
+
+    fn touch(&mut self, client: &ClientId) {
+        self.mark(client);
+    }
+
+    fn has_changes(&self) -> bool {
+        self.tracking.as_ref().is_some_and(|t| !t.dirty.is_empty())
+    }
+
+    fn settle(&mut self) {
+        if let Some(t) = &mut self.tracking {
+            t.dirty = t
+                .stored
+                .iter()
+                .filter(|id| !self.sessions.contains_key(*id))
+                .cloned()
+                .collect();
+        }
+    }
+
+    fn take_changes(&mut self) -> (Vec<ClientId>, Vec<ClientId>) {
+        let Some(t) = &mut self.tracking else {
+            return (Vec::new(), Vec::new());
+        };
+        let (mut write, mut delete) = (Vec::new(), Vec::new());
+        for id in std::mem::take(&mut t.dirty) {
+            let persistent = self.sessions.get(&id).is_some_and(|s| s.expiry_secs > 0);
+            if persistent {
+                t.stored.insert(Arc::clone(&id));
+                write.push(id);
+            } else if t.stored.remove(&id) {
+                delete.push(id);
+            }
+        }
+        (write, delete)
     }
 }
 
@@ -284,6 +391,31 @@ mod tests {
         drop(s.pop());
         assert_eq!(s.queued_bytes(), 0);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn tracking_store_reports_writes_and_deletes() {
+        let a: ClientId = "a".into();
+        let b: ClientId = "b".into();
+        let gone: ClientId = "gone".into();
+        let mut store = MemorySessionStore::tracking(vec![Arc::clone(&gone)]);
+        store.settle();
+        assert_eq!(store.take_changes(), (vec![], vec![Arc::clone(&gone)]));
+
+        // `a` is persistent, `b` is not: only `a` is written.
+        store.insert(Arc::clone(&a), StoredSession::new(60, Principal::default()));
+        store.insert(Arc::clone(&b), StoredSession::new(0, Principal::default()));
+        assert!(store.has_changes());
+        assert_eq!(store.take_changes(), (vec![Arc::clone(&a)], vec![]));
+        assert!(!store.has_changes());
+
+        // Reading doesn't mark; `get_mut` does. Removing a stored one deletes it.
+        let _ = store.get(&a);
+        assert!(!store.has_changes());
+        let _ = store.get_mut(&a);
+        assert_eq!(store.take_changes().0, vec![Arc::clone(&a)]);
+        store.remove(&a);
+        assert_eq!(store.take_changes(), (vec![], vec![a]));
     }
 
     #[test]

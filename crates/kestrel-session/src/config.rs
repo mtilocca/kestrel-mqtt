@@ -10,6 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Authenticator, NoAuthentication};
 use crate::budget::{HandshakeLimit, ReadBudget};
+use crate::control::ControlHandler;
+use crate::counters::Counters;
 
 // Compile-time constants: `NonZeroU32::new` returns an Option, and in a
 // `const` an impossible `None` would stop the *build*, never the broker.
@@ -161,6 +163,11 @@ pub struct ConnectionConfig {
     /// [`NoAuthentication`], lets everyone in anonymously (tests);
     /// `kestrel broker` always sets a real one.
     pub authenticator: Arc<dyn Authenticator>,
+    /// Runs `$CONTROL` commands (ADR-080). `None` (the default) = every
+    /// `$CONTROL` PUBLISH is refused. The broker sets it.
+    pub control: Option<Arc<dyn ControlHandler>>,
+    /// Traffic counters shared by all connections (ADR-081).
+    pub counters: Arc<Counters>,
 }
 
 impl Default for ConnectionConfig {
@@ -192,6 +199,8 @@ impl Default for ConnectionConfig {
             shutdown: None,
             authorizer: Arc::new(AllowAll),
             authenticator: Arc::new(NoAuthentication),
+            control: None,
+            counters: Arc::new(Counters::default()),
         }
     }
 }

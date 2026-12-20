@@ -42,12 +42,13 @@ use kestrel_codec::{
 };
 use kestrel_core::{
     Action as AclAction, Authorizer, ClientId, ConnectionState, Delivery, Message,
-    MessageProperties, Principal, SubscribeOutcome, SubscriptionRequest,
+    MessageProperties, Principal, SubscribeOutcome, SubscriptionRequest, is_broker_topic,
 };
 use kestrel_topic::{TopicFilter, TopicName};
 use tokio::time::Instant;
 
 use crate::config::ConnectionConfig;
+use crate::control::ControlHandler;
 use crate::inflight::{AckOutcome, NoRoom, Outflight, Resend};
 
 /// What the connection task should do after a packet.
@@ -81,12 +82,31 @@ pub(crate) enum Action {
         filters: Vec<TopicFilter>,
         refused: Vec<bool>,
     },
+    /// Send `ack`, run this `$CONTROL` command, publish the answer on
+    /// `response_topic`. **Never routed.**
+    Control {
+        topic: String,
+        response_topic: TopicName,
+        correlation_data: Option<Bytes>,
+        payload: Secret,
+        ack: Option<Packet>,
+    },
     /// Hand this message to the router, then send `ack` (PUBACK / PUBREC) if
     /// there is one.
     Publish {
         message: Message,
         ack: Option<Packet>,
     },
+}
+
+/// A payload that may hold a password: `Debug` shows only its length.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Secret(pub(crate) Bytes);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
+    }
 }
 
 /// State of one connected client.
@@ -124,6 +144,8 @@ pub(crate) struct Session {
     principal: Principal,
     /// The ACL shared with the router (`ConnectionConfig::authorizer`).
     authorizer: Arc<dyn Authorizer>,
+    /// Runs `$CONTROL` commands (ADR-080).
+    control: Option<Arc<dyn ControlHandler>>,
     /// The topic of the last PUBLISH refused by the ACL, for the
     /// connection's denial log ([`Session::take_denied_publish`]).
     denied_publish: Option<TopicName>,
@@ -167,6 +189,7 @@ impl Session {
             deferred_resend: VecDeque::new(),
             principal: Principal::anonymous(client_id),
             authorizer: Arc::clone(&config.authorizer),
+            control: config.control.clone(),
             denied_publish: None,
         }
     }
@@ -420,6 +443,10 @@ impl Session {
 
     /// Takes the `Publish` by value: its topic, properties and payload move
     /// into the [`Message`] without cloning the strings.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "every check a PUBLISH passes, in order; splitting it hides the order"
+    )]
     fn publish(&mut self, mut publish: Publish) -> Action {
         // [MQTT-3.3.4-6]: a PUBLISH from a client MUST NOT carry Subscription
         // Identifiers; only the server adds them, on delivery.
@@ -470,20 +497,16 @@ impl Session {
         // isn't kept waiting for a PUBREL). QoS 0 has no ack: dropped
         // silently, like the spec allows; the client isn't told which topics
         // exist or are guarded.
-        if !self
-            .authorizer
-            .authorize(&self.principal, AclAction::Publish, topic.as_str())
+        // `$SYS` belongs to the broker: no rule lets a client publish there
+        // (ADR-081).
+        let sys = topic.as_str().split('/').next() == Some("$SYS");
+        if sys
+            || !self
+                .authorizer
+                .authorize(&self.principal, AclAction::Publish, topic.as_str())
         {
             self.denied_publish = Some(topic);
-            return match (publish.qos, publish.packet_id) {
-                (QoS::AtLeastOnce, Some(id)) => {
-                    Action::Reply(Packet::PubAck(ack_with(id, ReasonCode::NotAuthorized)))
-                }
-                (QoS::ExactlyOnce, Some(id)) => {
-                    Action::Reply(Packet::PubRec(ack_with(id, ReasonCode::NotAuthorized)))
-                }
-                _ => Action::None,
-            };
+            return refuse(&publish, ReasonCode::NotAuthorized);
         }
 
         // Payload Format Indicator = 1 promises UTF-8 text. We check it
@@ -504,6 +527,28 @@ impl Session {
                 ))),
                 _ => Action::Disconnect(ReasonCode::PayloadFormatInvalid),
             };
+        }
+
+        // `$CONTROL` is a command for the broker, decided here, after alias
+        // resolution, so no spelling of the topic gets it routed (ADR-080).
+        // The RETAIN flag is ignored: nothing is ever stored.
+        let control = is_broker_topic(topic.as_str());
+        if control {
+            let response = publish.properties.response_topic.as_ref();
+            let checked = match &self.control {
+                Some(handler) => handler.check(
+                    &self.principal,
+                    topic.as_str(),
+                    response.map(TopicName::as_str),
+                ),
+                None => Err(ReasonCode::ImplementationSpecificError),
+            };
+            if let Err(reason) = checked {
+                if reason == ReasonCode::NotAuthorized {
+                    self.denied_publish = Some(topic);
+                }
+                return refuse(&publish, reason);
+            }
         }
 
         let ack = match (publish.qos, publish.packet_id) {
@@ -528,10 +573,37 @@ impl Session {
                 return Action::Disconnect(ReasonCode::ProtocolError);
             }
         };
+        if control {
+            // The handler required a Response Topic, so it is there.
+            let Some(response_topic) = publish.properties.response_topic else {
+                return Action::Disconnect(ReasonCode::ImplementationSpecificError);
+            };
+            // Copies, for the same reason as `message_from_publish`.
+            return Action::Control {
+                topic: topic.as_str().to_owned(),
+                response_topic,
+                correlation_data: publish
+                    .properties
+                    .correlation_data
+                    .map(|data| Bytes::copy_from_slice(&data)),
+                payload: Secret(Bytes::copy_from_slice(&publish.payload)),
+                ack,
+            };
+        }
         Action::Publish {
             message: message_from_publish(topic, publish, &self.client_id),
             ack,
         }
+    }
+}
+
+/// Refuses a PUBLISH with `reason`: QoS 1 in PUBACK, QoS 2 in PUBREC (the
+/// exchange ends there); QoS 0 has no answer and is dropped.
+fn refuse(publish: &Publish, reason: ReasonCode) -> Action {
+    match (publish.qos, publish.packet_id) {
+        (QoS::AtLeastOnce, Some(id)) => Action::Reply(Packet::PubAck(ack_with(id, reason))),
+        (QoS::ExactlyOnce, Some(id)) => Action::Reply(Packet::PubRec(ack_with(id, reason))),
+        _ => Action::None,
     }
 }
 

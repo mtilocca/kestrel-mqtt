@@ -14,8 +14,8 @@
 //! `payload_base64` when it isn't), and the properties that were set.
 
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::process::ExitCode;
+use tokio::io::AsyncWriteExt as _;
 
 use anyhow::{Context as _, bail};
 use clap::Args;
@@ -106,7 +106,9 @@ async fn subscribe_and_print(args: SubArgs) -> anyhow::Result<()> {
             tokio::time::Instant::now().checked_add(std::time::Duration::from_secs(secs))
         });
     let mut received = 0u64;
-    let mut stdout = std::io::stdout().lock();
+    // Async stdout writes on a helper thread: a pipe nobody reads then stops
+    // this loop, not the whole runtime, so keep-alive pings still go out.
+    let mut stdout = tokio::io::stdout();
     loop {
         if args.count.is_some_and(|count| received >= count) {
             break;
@@ -124,7 +126,11 @@ async fn subscribe_and_print(args: SubArgs) -> anyhow::Result<()> {
                 let line = format_message(&message, &args);
                 // A closed pipe (`kestrel sub … | head -1`) is a normal way
                 // to stop, not an error.
-                if stdout.write_all(&line).and_then(|()| stdout.flush()).is_err() {
+                let written = async {
+                    stdout.write_all(&line).await?;
+                    stdout.flush().await
+                };
+                if written.await.is_err() {
                     break;
                 }
             }

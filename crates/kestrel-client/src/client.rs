@@ -189,6 +189,7 @@ impl Client {
         if self.state != State::Disconnected {
             return Err(ClientError::AlreadyConnected);
         }
+        self.validate_options()?;
         // A new transport: nothing half-received or half-sent carries over.
         self.rx.clear();
         self.tx.clear();
@@ -306,6 +307,7 @@ impl Client {
         now: u64,
     ) -> Result<Option<PacketId>, ClientError> {
         self.require_connected()?;
+        self.require_transmit_room()?;
         if qos_rank(message.qos) > qos_rank(self.server_max_qos) {
             return Err(ClientError::QosNotSupported(self.server_max_qos));
         }
@@ -360,6 +362,7 @@ impl Client {
         now: u64,
     ) -> Result<PacketId, ClientError> {
         self.require_connected()?;
+        self.require_transmit_room()?;
         self.require_pending_room()?;
         let packet_id = self.allocate_packet_id()?;
         let packet = Packet::Subscribe(Subscribe {
@@ -380,6 +383,7 @@ impl Client {
         now: u64,
     ) -> Result<PacketId, ClientError> {
         self.require_connected()?;
+        self.require_transmit_room()?;
         self.require_pending_room()?;
         let packet_id = self.allocate_packet_id()?;
         let packet = Packet::Unsubscribe(Unsubscribe {
@@ -791,6 +795,36 @@ impl Client {
         } else {
             Err(ClientError::NotConnected)
         }
+    }
+
+    /// The application's requests stop when too much is already waiting to
+    /// be written (acks we owe are still queued: `process` stops decoding
+    /// instead). One packet may overshoot the limit; the next call is refused.
+    fn require_transmit_room(&self) -> Result<(), ClientError> {
+        if self.tx.len() >= self.options.max_transmit_buffer {
+            Err(ClientError::TransmitBufferFull)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A zero limit would make the client silently stop working.
+    fn validate_options(&self) -> Result<(), ClientError> {
+        let o = &self.options;
+        let zero = if o.max_events == 0 {
+            "max_events must be at least 1"
+        } else if o.max_inflight == 0 {
+            "max_inflight must be at least 1"
+        } else if o.receive_maximum == 0 {
+            "receive_maximum must be at least 1"
+        } else if o.max_packet_size == 0 {
+            "max_packet_size must be at least 1"
+        } else if o.max_transmit_buffer == 0 {
+            "max_transmit_buffer must be at least 1"
+        } else {
+            return Ok(());
+        };
+        Err(ClientError::InvalidOptions(zero))
     }
 
     fn require_pending_room(&self) -> Result<(), ClientError> {

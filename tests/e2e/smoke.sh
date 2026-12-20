@@ -68,7 +68,17 @@ if [ "$HAVE_MOSQ" = 1 ]; then
   mosquitto_pub $M -t home/x -m y -q 1 2>/dev/null; refused "mosquitto_pub without a password refused" $?
   mosquitto_pub -V mqttv5 -h 127.0.0.1 -p "$PA" -t home/x -m y 2>/dev/null; refused "plain TCP to the TLS port refused" $?
 fi
+"$K" pub $H -t keep/state -m "still here" -r -q 1
+"$K" pub $H -t keep/gone -m "temporary" -r -q 1
+"$K" pub $H -t keep/gone -m "" -r -q 1
 stop_broker; check "SIGTERM: exit 0" "$?" "0"
+check "the persistence file is private (0600)" "$(stat -c %a "$KESTREL_STATE_DIR/kestrel.redb" 2>/dev/null || stat -f %Lp "$KESTREL_STATE_DIR/kestrel.redb")" "600"
+KESTREL_CONFIG=/dev/null "$K" broker --bind "$A" 2>"$WORK/dev2.log" &
+BROKER_PID=$!
+wait_healthy "$A"; check "restart on the same state directory" "$?" "0"
+"$K" sub $H -t 'keep/#' -v -C 1 -W 3 > "$WORK/keep.out"
+check "retained message survived the restart (deleted one did not)" "$(tr '\n' '|' < "$WORK/keep.out")" "keep/state still here|"
+stop_broker; check "SIGTERM after the restart: exit 0" "$?" "0"
 
 echo "== B. a real deployment: own certificates, users, ACLs"
 D="$WORK/etc"; mkdir -p "$D"

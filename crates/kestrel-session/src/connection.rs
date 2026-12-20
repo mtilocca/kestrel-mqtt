@@ -30,13 +30,14 @@ use std::time::Duration;
 use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt};
 use kestrel_codec::{
-    ConnAck, ConnAckProperties, Connect, DecodeError, Disconnect, Packet, PacketType, QoS,
+    ConnAck, ConnAckProperties, Connect, DecodeError, Disconnect, Packet, PacketType, Publish, QoS,
     ReasonCode,
 };
 use kestrel_core::{
     Action as AclAction, ClientId, ConnectError, ConnectionId, Delivery, DisconnectReason,
-    Outbound, OutboxReceiver, RouterHandle, RouterStats, SessionRequest,
+    Outbound, OutboxReceiver, RouterHandle, RouterStats, SessionRequest, is_broker_topic,
 };
+use kestrel_topic::TopicName;
 use secrecy::SecretSlice;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
@@ -48,6 +49,7 @@ use crate::budget::ReadBudget;
 use crate::client_id;
 use crate::codec::{MqttCodec, ReadError, WriteError};
 use crate::config::ConnectionConfig;
+use crate::control::ControlRequest;
 use crate::session::{self, Action, Delivered, Session};
 
 /// Initial read buffer per connection (docs/01 §6). It grows to the size of
@@ -160,6 +162,9 @@ where
     let small = config.small_packet_limit.get();
     let codec = MqttCodec::with_budget(small, usize::try_from(small).unwrap_or(usize::MAX), budget);
     let mut framed = Framed::with_capacity(stream, codec, READ_BUFFER_INITIAL);
+    framed
+        .codec_mut()
+        .set_counters(Arc::clone(&config.counters));
     *framed.write_buffer_mut() = BytesMut::with_capacity(WRITE_BUFFER_INITIAL);
 
     let Established {
@@ -415,6 +420,7 @@ where
     let requested_expiry = connect.properties.session_expiry_interval.unwrap_or(0);
     let client_receive_maximum = connect.properties.receive_maximum;
 
+    let peer_addr = peer.addr;
     // Authentication (ADR-064): who is this? The password is copied into a
     // `SecretSlice` (wiped on drop, never printed). Bounded by
     // `connect_timeout`: a password check queued behind many others must not
@@ -434,6 +440,17 @@ where
         Ok(AuthDecision::Allow(principal)) => principal,
         Ok(AuthDecision::Refuse(reason)) => {
             debug!(?reason, "authentication refused");
+            // A CONNECT with no credentials at all that is refused for being
+            // anonymous (what `kestrel health` and Docker health checks
+            // send every few seconds) is not a failed login: counting it
+            // would make `auth/failures_total` useless for alerting. It is
+            // still a refused connection (`Counters::refused`, ADR-083).
+            let anonymous_attempt = reason == ReasonCode::NotAuthorized
+                && connect.username.is_none()
+                && connect.password.is_none();
+            if !anonymous_attempt {
+                config.counters.auth_failures.increment();
+            }
             return Err(refuse(framed, reason, config).await);
         }
         Err(_elapsed) => {
@@ -445,10 +462,12 @@ where
     // Refuse it now if its topic isn't allowed, rather than accept a Will
     // that will be dropped silently (the router checks again when it is
     // published, against the session's owner: rules may change meanwhile).
+    // A Will can't be an admin command, nor fake statistics (ADR-080).
     if let Some(will) = &connect.will
-        && !config
-            .authorizer
-            .authorize(&principal, AclAction::Publish, will.topic.as_str())
+        && (is_broker_topic(will.topic.as_str())
+            || !config
+                .authorizer
+                .authorize(&principal, AclAction::Publish, will.topic.as_str()))
     {
         debug!("Will topic not authorised");
         return Err(refuse(framed, ReasonCode::NotAuthorized, config).await);
@@ -473,6 +492,7 @@ where
         // Who owns the session (ADR-059): the router refuses a client id
         // whose session belongs to another user.
         principal: principal.clone(),
+        peer: peer_addr,
     };
     let connected = match router
         .connect_session(client_id.clone(), connection, request)
@@ -966,7 +986,7 @@ where
         // (ADR-029).
         let held = framed.codec_mut().take_completed_reservation();
         let in_flight_before = session.outbound_in_flight();
-        let action = handle_packet(session, packet, link);
+        let action = handle_packet(session, packet, link, config);
         let held = if matches!(action, Action::Publish { .. }) {
             held
         } else {
@@ -1000,9 +1020,15 @@ where
 }
 
 /// `Session::handle`, plus the denial log for a PUBLISH the ACL refused.
-fn handle_packet(session: &mut Session, packet: Packet, link: &RouterLink<'_>) -> Action {
+fn handle_packet(
+    session: &mut Session,
+    packet: Packet,
+    link: &RouterLink<'_>,
+    config: &ConnectionConfig,
+) -> Action {
     let action = session.handle(packet);
     if let Some(topic) = session.take_denied_publish() {
+        config.counters.publishes_denied.increment();
         link.denials.log("PUBLISH", &link.principal, topic.as_str());
     }
     action
@@ -1160,6 +1186,30 @@ where
             }
             Err(_closed) => Err(router_gone(framed, config).await),
         },
+        Action::Control {
+            topic,
+            response_topic,
+            correlation_data,
+            payload,
+            ack,
+        } => {
+            // Acknowledge receipt first, then run it (a command may end this
+            // very connection), then answer. The packet's share of the
+            // large-packet budget is held until the command is done.
+            if let Some(ack) = ack {
+                reply(framed, ack, config).await?;
+            }
+            run_control(
+                framed,
+                link,
+                config,
+                (topic, payload.0),
+                (response_topic, correlation_data),
+            )
+            .await?;
+            drop(held);
+            Ok(())
+        }
         Action::Publish { message, ack } => {
             // Waits while the router is behind (its in-flight byte budget or
             // command channel is full): back-pressure on a fast publisher, by
@@ -1179,6 +1229,57 @@ where
                 None => Ok(()),
             }
         }
+    }
+}
+
+/// Bytes of a reply PUBLISH besides its payload, topic and Correlation Data:
+/// fixed header, the length fields and the property identifier, generously.
+const REPLY_OVERHEAD: usize = 16;
+
+/// Runs a `$CONTROL` command and publishes its answer (QoS 0) to *this*
+/// connection only: it never goes near the router, so nobody else can see it
+/// (ADR-080). `$CONTROL` payloads are never logged.
+async fn run_control<S>(
+    framed: &mut Framed<S, MqttCodec>,
+    link: &RouterLink<'_>,
+    config: &ConnectionConfig,
+    (topic, payload): (String, bytes::Bytes),
+    (response_topic, correlation_data): (TopicName, Option<bytes::Bytes>),
+) -> Result<(), Closed>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // `Session` only returns `Action::Control` when a handler accepted it.
+    let Some(handler) = &config.control else {
+        return Ok(());
+    };
+    let limit = framed
+        .codec()
+        .peer_max_packet_size()
+        .unwrap_or(u32::MAX)
+        .min(config.max_packet_size.get());
+    let overhead = REPLY_OVERHEAD
+        + response_topic.as_str().len()
+        + correlation_data.as_ref().map_or(0, bytes::Bytes::len);
+    let max_reply_bytes = usize::try_from(limit)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(overhead);
+    let request = ControlRequest {
+        principal: link.principal.clone(),
+        topic,
+        payload,
+        max_reply_bytes,
+    };
+    let payload = handler.run(request).await;
+    let mut publish = Publish::new(response_topic, payload);
+    publish.properties.correlation_data = correlation_data;
+    match send(framed, Packet::Publish(publish), config).await {
+        // Too big for the client even as an error: nothing useful to send.
+        Err(Closed::Write(WriteError::TooLargeForPeer { .. })) => {
+            debug!("admin reply larger than the client accepts: discarded");
+            Ok(())
+        }
+        sent => sent,
     }
 }
 
@@ -1222,6 +1323,10 @@ where
             Err(disconnect(framed, ReasonCode::SessionTakenOver, config).await)
         }
         // A slow QoS 1/2 subscriber whose session queue is full (ADR-032).
+        Some(Outbound::Disconnect(DisconnectReason::AdministrativeAction)) => {
+            info!("disconnected by an administrator");
+            Err(disconnect(framed, ReasonCode::AdministrativeAction, config).await)
+        }
         Some(Outbound::Disconnect(DisconnectReason::QuotaExceeded)) => {
             debug!("router: session queue full, slow client disconnected");
             Err(disconnect(framed, ReasonCode::QuotaExceeded, config).await)
@@ -1414,6 +1519,7 @@ fn reason_text(reason: ReasonCode) -> &'static str {
         ReasonCode::ReceiveMaximumExceeded => "receive maximum exceeded",
         ReasonCode::PayloadFormatInvalid => "payload format invalid",
         ReasonCode::NotAuthorized => "not authorized",
+        ReasonCode::AdministrativeAction => "disconnected by an administrator",
         _ => "disconnected by the server",
     }
 }

@@ -83,6 +83,7 @@ fn principal(name: &str, client_id: &str) -> Principal {
 
 fn request(name: &str, client_id: &str, clean_start: bool, expiry_secs: u32) -> SessionRequest {
     SessionRequest {
+        peer: None,
         clean_start,
         expiry_secs,
         principal: principal(name, client_id),

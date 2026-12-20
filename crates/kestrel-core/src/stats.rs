@@ -1,9 +1,10 @@
 //! Router counters, readable from any task (for tests now, `$SYS` in Phase 7).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::outbox::Budget;
+use crate::persist::PersistStats;
 
 /// What the router has done so far. Get it with [`crate::RouterHandle::stats`].
 ///
@@ -26,6 +27,13 @@ pub struct RouterStats {
     discarded_writes: AtomicU64,
     denied_deliveries: AtomicU64,
     denied_wills: AtomicU64,
+    // Current sizes, set by the router task (for `$SYS`).
+    clients: AtomicU64,
+    retained_count: AtomicU64,
+    retained_bytes: AtomicU64,
+    subscription_bytes: AtomicU64,
+    /// The persistence counters, set once when persistence starts (ADR-084).
+    persist: OnceLock<Arc<PersistStats>>,
     pub(crate) budget: Arc<Budget>,
     /// Broker-wide budget for session queues (ADR-031).
     pub(crate) session_budget: Arc<Budget>,
@@ -54,9 +62,24 @@ impl RouterStats {
             discarded_writes: AtomicU64::new(0),
             denied_deliveries: AtomicU64::new(0),
             denied_wills: AtomicU64::new(0),
+            clients: AtomicU64::new(0),
+            retained_count: AtomicU64::new(0),
+            retained_bytes: AtomicU64::new(0),
+            subscription_bytes: AtomicU64::new(0),
+            persist: OnceLock::new(),
             budget: Budget::new(outbox_budget_bytes),
             session_budget: Budget::new(session_budget),
         }
+    }
+
+    /// The persistence counters; `None` when nothing is written to disk.
+    #[must_use]
+    pub fn persistence(&self) -> Option<&PersistStats> {
+        self.persist.get().map(AsRef::as_ref)
+    }
+
+    pub(crate) fn set_persist(&self, stats: Arc<PersistStats>) {
+        let _ = self.persist.set(stats);
     }
 
     /// Deliveries queued into an outbox.
@@ -174,6 +197,47 @@ impl RouterStats {
     #[must_use]
     pub fn denied_wills(&self) -> u64 {
         self.denied_wills.load(Ordering::Relaxed)
+    }
+
+    /// Clients connected now.
+    #[must_use]
+    pub fn clients_connected(&self) -> u64 {
+        self.clients.load(Ordering::Relaxed)
+    }
+
+    /// Retained messages stored now (`$SYS` topics not included).
+    #[must_use]
+    pub fn retained_count(&self) -> u64 {
+        self.retained_count.load(Ordering::Relaxed)
+    }
+
+    /// Bytes the retained messages hold.
+    #[must_use]
+    pub fn retained_bytes(&self) -> u64 {
+        self.retained_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Bytes charged to the subscription budget.
+    #[must_use]
+    pub fn subscription_bytes(&self) -> u64 {
+        self.subscription_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_gauges(
+        &self,
+        clients: usize,
+        retained_count: usize,
+        retained_bytes: usize,
+        subscription_bytes: usize,
+    ) {
+        let to_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        self.clients.store(to_u64(clients), Ordering::Relaxed);
+        self.retained_count
+            .store(to_u64(retained_count), Ordering::Relaxed);
+        self.retained_bytes
+            .store(to_u64(retained_bytes), Ordering::Relaxed);
+        self.subscription_bytes
+            .store(to_u64(subscription_bytes), Ordering::Relaxed);
     }
 
     pub(crate) fn count_denied_delivery(&self) {

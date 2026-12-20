@@ -10,9 +10,9 @@ Pick one:
 
 | How | Command |
 | --- | --- |
-| Debian / Ubuntu / Raspberry Pi OS (`.deb`) | download `kestrel_0.1.0-1_<arch>.deb` from the [releases page](https://github.com/mtilocca/kestrel-mqtt/releases), then `sudo apt install ./kestrel_0.1.0-1_<arch>.deb` |
-| Any Linux (static binary) | download `kestrel-0.1.0-<target>.tar.gz`, then `tar xzf kestrel-0.1.0-*.tar.gz` and put `kestrel` on your `PATH` |
-| Docker | `docker pull ghcr.io/mtilocca/kestrel-mqtt:0.1.0` (see [deployment.md](deployment.md#docker)) |
+| Debian / Ubuntu / Raspberry Pi OS (`.deb`) | download `kestrel_0.2.0-1_<arch>.deb` from the [releases page](https://github.com/mtilocca/kestrel-mqtt/releases), then `sudo apt install ./kestrel_0.2.0-1_<arch>.deb` |
+| Any Linux (static binary) | download `kestrel-0.2.0-<target>.tar.gz`, then `tar xzf kestrel-0.2.0-*.tar.gz` and put `kestrel` on your `PATH` |
+| Docker | `docker pull ghcr.io/mtilocca/kestrel-mqtt:0.2.0` (see [deployment.md](deployment.md#docker)) |
 | Rust toolchain (Linux, macOS) | `cargo install kestrel-mqtt` |
 | From source | `git clone https://github.com/mtilocca/kestrel-mqtt.git`, then `cd kestrel-mqtt` and `cargo build --release -p kestrel-mqtt` (binary in `target/release/kestrel`) |
 

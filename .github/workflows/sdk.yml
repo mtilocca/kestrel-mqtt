@@ -1,0 +1,97 @@
+# The embedded SDK (sdk/): the adapter and every board example are built on
+# each change. Nothing here runs on hardware.
+name: SDK
+
+on:
+  pull_request:
+    paths:
+      - "sdk/**"
+      - "crates/kestrel-client/**"
+      - "crates/kestrel-codec/**"
+      - "crates/kestrel-topic/**"
+      - ".github/workflows/sdk.yml"
+  push:
+    branches: [main]
+    paths:
+      - "sdk/**"
+      - "crates/kestrel-client/**"
+      - "crates/kestrel-codec/**"
+      - "crates/kestrel-topic/**"
+      - ".github/workflows/sdk.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Placeholder settings: they make the builds include the TLS and login code.
+  KESTREL_WIFI_SSID: ci
+  KESTREL_WIFI_PASS: ci-wifi-password
+  KESTREL_USER: ci
+  KESTREL_PASSWORD: ci-password-only
+
+jobs:
+  # The shared crate: TLS path against a real broker on the host, then the
+  # adapter for Cortex-M4/M7 (the STM32F and H7 targets).
+  common:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: thumbv7em-none-eabihf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sdk/common
+      - run: cargo test --manifest-path sdk/common/Cargo.toml --locked
+      - run: cargo clippy --manifest-path sdk/common/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo build --manifest-path sdk/common/Cargo.toml --locked --target thumbv7em-none-eabihf
+      - run: cargo build -p kestrel-client --features embedded --locked --target thumbv7em-none-eabihf
+
+  stm32:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [stm32h753, stm32u575-st67]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sdk/${{ matrix.example }}
+      - name: A throwaway CA, so that TLS is compiled in
+        run: |
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -keyout /tmp/ca-key.pem -out /tmp/ca.pem -days 2 -subj /CN=ci
+          echo "KESTREL_CA_FILE=/tmp/ca.pem" >> "$GITHUB_ENV"
+      # The toolchain and target come from the example's rust-toolchain.toml
+      # (nightly) or the runner's stable rustup.
+      - name: Build
+        working-directory: sdk/${{ matrix.example }}
+        run: |
+          [ -f rust-toolchain.toml ] || rustup target add thumbv7em-none-eabihf
+          rustup show
+          cargo build --release --locked
+
+  esp32s3:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: esp-rs/xtensa-toolchain@v1.7.0
+        with:
+          version: "1.100.0.0"
+          buildtargets: esp32s3
+          default: false
+          ldproxy: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sdk/esp32s3
+      - name: A throwaway CA, so that TLS is compiled in
+        run: |
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -keyout /tmp/ca-key.pem -out /tmp/ca.pem -days 2 -subj /CN=ci
+          echo "KESTREL_CA_FILE=/tmp/ca.pem" >> "$GITHUB_ENV"
+      - name: Build
+        working-directory: sdk/esp32s3
+        run: cargo build --release --locked

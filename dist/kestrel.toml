@@ -34,7 +34,15 @@
 # <state_dir>/admin-password); `kestrel pub` / `sub` find them by themselves.
 # Production: set tls.cert_file / tls.key_file and auth.password_file.
 # Reload certificates, CRLs, the password file and [acl] without a restart:
-# SIGHUP (`systemctl reload kestrel`). Other changes need a restart.
+# SIGHUP (`systemctl reload kestrel`) or the admin `reload` command. Other
+# changes need a restart (a reload warns when [auth] settings changed).
+#
+# Administration over MQTT: a user with the `admin` role publishes to
+# $CONTROL/kestrel/v1/<command> (clients, sessions, users, acl, reload, stats).
+# Commands that change users write auth.password_file; `acl/set` writes
+# acl.file. The broker must be able to write those files AND their directory:
+# with the systemd unit that means a place under /var/lib/kestrel, not
+# /etc/kestrel (read-only for the service).
 
 # Where development credentials live. Default: $KESTREL_STATE_DIR, then
 # systemd's $STATE_DIRECTORY, then /var/lib/kestrel if it exists, else
@@ -245,6 +253,12 @@
 #failure_backoff_max = "60s"
 
 [acl]
+# Keep the ACL in its own file instead, so `acl/set` over $CONTROL can edit
+# it. The file has the keys below without the `acl.` prefix
+# (anonymous_roles, [[role]], [[user]]); with it, none of them may be here.
+# The file must exist.
+# file = "/var/lib/kestrel/acl.toml"
+#
 # Deny by default: a user may only do what one of its roles allows. The
 # built-in role "admin" allows everything, $SYS included. No username is
 # special: a user named "admin" gets nothing unless listed with the role
@@ -274,3 +288,47 @@
 # [[acl.user]]
 # name = "ops"
 # roles = ["admin"]
+
+[sys]
+# Statistics on $SYS/kestrel/... topics (retained; readable only with the
+# `admin` role or an explicit rule such as { allow = "read", topic =
+# "$SYS/kestrel/#" }; no client can publish there).
+#enabled = true
+# How often they are refreshed. 1s..=1d.
+#interval = "10s"
+
+# Prometheus text endpoint, GET /metrics. Off unless `bind` is set; needs a
+# build with `--features metrics`. NO authentication: whoever reaches the
+# address can read the numbers, so keep it on loopback (or firewall it).
+# [metrics]
+# bind = "127.0.0.1:9883"
+
+[persistence]
+# Retained messages, persistent sessions (their subscriptions, queued QoS 1/2
+# messages and in-flight state) and pending delayed Wills are kept in one
+# file and survive a restart or a crash. QoS 0 messages, sessions with
+# Session Expiry 0, statistics and connections are never stored. The file
+# holds message payloads in clear text: it is mode 0600 in the state
+# directory; disk encryption is up to you.
+#enabled = true
+# The file. Default: kestrel.redb in the state directory (state_dir).
+# path = "/var/lib/kestrel/kestrel.redb"
+# How hard a write is pushed to the disk:
+#   "interval"    one commit per flush_interval; a crash or power cut loses at
+#                 most the last interval (default);
+#   "every-write" a commit after every change: safest, most flash wear;
+#   "never"       the operating system decides (a commit is still forced once
+#                 a minute and at shutdown): fastest, least wear. Use it, or a
+#                 longer flush_interval, on SD cards and eMMC.
+#sync = "interval"
+# How often changed data is written. 100ms..=1h. Several changes to the same
+# topic or session within one interval cost one write.
+#flush_interval = "1s"
+# The file takes no new changes beyond this size (counted in
+# $SYS/kestrel/persistence/dropped_total); the broker keeps working from
+# memory. 1MiB..=64GiB.
+#max_bytes = "64MiB"
+# A file that cannot be read: "move-aside" renames it to
+# kestrel.redb.corrupt-<unix time>, logs an ERROR and starts empty; "fail"
+# refuses to start. A file written by a NEWER Kestrel is always refused.
+#on_corrupt = "move-aside"

@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kestrel_broker::ConnectionRate;
+use kestrel_broker::control::{AclDocument, AclRole, AclRule, AclUser};
 use kestrel_broker::password::validate_username;
 use kestrel_broker::tls::{ClientAuth, IdentitySource, TlsVersion};
 use kestrel_core::acl::{AclRules, Permission, Role, Rule, UserRoles};
@@ -62,6 +63,8 @@ pub(super) struct AuthSection {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct AclSection {
+    /// `acl.file`: the ACL lives there instead (and `$CONTROL` may edit it).
+    file: V<String>,
     anonymous_roles: V<Vec<String>>,
     role: Vec<Spanned<RoleToml>>,
     user: Vec<Spanned<UserToml>>,
@@ -141,8 +144,11 @@ pub struct SecuritySettings {
     pub failure_backoff: Duration,
     /// Longest block.
     pub failure_backoff_max: Duration,
-    /// The `[acl]` section as the ACL engine's data types.
+    /// The `[acl]` section as the ACL engine's data types (empty with
+    /// `acl_file`).
     pub acl: AclRules,
+    /// `acl.file`: the ACL comes from this file (ADR-080).
+    pub acl_file: Option<PathBuf>,
 }
 
 impl Default for SecuritySettings {
@@ -165,6 +171,7 @@ impl Default for SecuritySettings {
             failure_backoff: Duration::from_secs(1),
             failure_backoff_max: Duration::from_secs(60),
             acl: AclRules::default(),
+            acl_file: None,
         }
     }
 }
@@ -375,6 +382,19 @@ pub(super) fn validate(
     // [acl]: shapes and names here; Acl::compile (role references, patterns)
     // runs when the broker starts and in check-config.
     out.acl = acl(ctx, s.acl)?;
+    if let Some(file) = &s.acl.file {
+        // One source of truth: rules in both places would leave the reader
+        // guessing which win.
+        if s.acl.anonymous_roles.is_some() || !s.acl.role.is_empty() || !s.acl.user.is_empty() {
+            return Err(ctx.error(
+                Some(file.span()),
+                "acl.file replaces the inline ACL: remove anonymous_roles, [[acl.role]] and \
+                 [[acl.user]] here (put them in the file, without the `acl.` prefix)"
+                    .into(),
+            ));
+        }
+        out.acl_file = Some(file.get_ref().into());
+    }
     Ok((out, rate))
 }
 
@@ -442,6 +462,125 @@ fn acl(ctx: &Ctx<'_>, section: &AclSection) -> Result<AclRules, ConfigError> {
         rules.anonymous_roles.clone_from(roles.get_ref());
     }
     Ok(rules)
+}
+
+// ---------------------------------------------------------------------------
+// The separate ACL file (`acl.file`) and its JSON form (`acl/get`, `acl/set`)
+// ---------------------------------------------------------------------------
+
+/// Parses an ACL file: the keys of `[acl]` at the top level
+/// (`anonymous_roles`, `[[role]]`, `[[user]]`).
+pub fn acl_from_toml(source: &str, text: &str) -> Result<AclRules, ConfigError> {
+    let section: AclSection = toml::from_str(text).map_err(|err| ConfigError {
+        source: source.to_owned(),
+        position: err.span().map(|s| super::line_col(text, s.start)),
+        message: err.message().trim().to_owned(),
+    })?;
+    let ctx = Ctx { source, text };
+    if let Some(file) = &section.file {
+        return Err(ctx.error(Some(file.span()), "an ACL file can't name another".into()));
+    }
+    acl(&ctx, &section)
+}
+
+/// The rules as the `$CONTROL` JSON document.
+#[must_use]
+pub fn acl_document(rules: &AclRules) -> AclDocument {
+    let rule = |rule: &Rule| {
+        let allow = match rule.permission {
+            Permission::Read => Some("read"),
+            Permission::Write => Some("write"),
+            Permission::ReadWrite => Some("readwrite"),
+            Permission::Deny => None,
+        };
+        AclRule {
+            allow: allow.map(str::to_owned),
+            deny: rule.permission == Permission::Deny,
+            topic: rule.pattern.clone(),
+        }
+    };
+    AclDocument {
+        roles: rules
+            .roles
+            .iter()
+            .map(|r| AclRole {
+                name: r.name.clone(),
+                rules: r.rules.iter().map(rule).collect(),
+            })
+            .collect(),
+        users: rules
+            .users
+            .iter()
+            .map(|u| AclUser {
+                name: u.username.clone(),
+                roles: u.roles.clone(),
+            })
+            .collect(),
+        anonymous_roles: rules.anonymous_roles.clone(),
+    }
+}
+
+/// A `$CONTROL` document as rules, plus the ACL file text that says the same.
+/// It goes *through* the file text, so exactly the file's checks apply and
+/// what gets written is known to load.
+pub fn acl_from_document(document: &AclDocument) -> Result<(AclRules, String), String> {
+    let mut text = String::from(
+        "# Kestrel ACL, written by the broker over $CONTROL (acl/set).\n\
+         # Comments added by hand are lost at the next change.\n",
+    );
+    let roles = document.roles.iter().map(|role| {
+        let rules = role.rules.iter().map(|rule| {
+            let mut keys = Vec::new();
+            if let Some(allow) = &rule.allow {
+                keys.push(format!("allow = {}", q(allow)));
+            }
+            if rule.deny {
+                keys.push("deny = true".to_owned());
+            }
+            keys.push(format!("topic = {}", q(&rule.topic)));
+            format!("{{ {} }}", keys.join(", "))
+        });
+        (role.name.as_str(), rules.collect::<Vec<_>>())
+    });
+    let users = document
+        .users
+        .iter()
+        .map(|u| (u.name.as_str(), u.roles.as_slice()));
+    write_acl(&mut text, "", &document.anonymous_roles, roles, users);
+    let parsed = acl_from_toml("acl", &text).map_err(|e| e.message)?;
+    Ok((parsed, text))
+}
+
+/// Writes ACL keys and tables; `prefix` is `"acl."` inside the main config.
+#[allow(
+    clippy::format_push_string,
+    reason = "rare, short strings; readability first"
+)]
+fn write_acl<'a>(
+    out: &mut String,
+    prefix: &str,
+    anonymous_roles: &[String],
+    roles: impl Iterator<Item = (&'a str, Vec<String>)>,
+    users: impl Iterator<Item = (&'a str, &'a [String])>,
+) {
+    out.push_str(&format!(
+        "anonymous_roles = {}\n",
+        q_list(anonymous_roles.iter().map(|r| q(r)))
+    ));
+    for (name, rules) in roles {
+        out.push_str(&format!(
+            "\n[[{prefix}role]]\nname = {}\nrules = {}\n",
+            q(name),
+            q_list(rules)
+        ));
+    }
+    for (name, roles) in users {
+        out.push_str(&format!(
+            "\n[[{prefix}user]]\nname = {}\nroles = {}\n",
+            q(name),
+            q_list(roles.iter().map(|r| q(r)))
+        ));
+    }
 }
 
 #[allow(
@@ -540,11 +679,12 @@ impl SecuritySettings {
             Dur(self.failure_backoff),
             Dur(self.failure_backoff_max),
         ));
-        out.push_str(&format!(
-            "[acl]\nanonymous_roles = {}\n",
-            q_list(self.acl.anonymous_roles.iter().map(|r| q(r)))
-        ));
-        for role in &self.acl.roles {
+        out.push_str("[acl]\n");
+        if let Some(file) = &self.acl_file {
+            out.push_str(&format!("file = {}\n", q_path(file)));
+            return out;
+        }
+        let roles = self.acl.roles.iter().map(|role| {
             let rules = role.rules.iter().map(|rule| {
                 let what = match rule.permission {
                     Permission::Read => "allow = \"read\"",
@@ -554,19 +694,14 @@ impl SecuritySettings {
                 };
                 format!("{{ {what}, topic = {} }}", q(&rule.pattern))
             });
-            out.push_str(&format!(
-                "\n[[acl.role]]\nname = {}\nrules = {}\n",
-                q(&role.name),
-                q_list(rules)
-            ));
-        }
-        for user in &self.acl.users {
-            out.push_str(&format!(
-                "\n[[acl.user]]\nname = {}\nroles = {}\n",
-                q(&user.username),
-                q_list(user.roles.iter().map(|r| q(r)))
-            ));
-        }
+            (role.name.as_str(), rules.collect::<Vec<_>>())
+        });
+        let users = self
+            .acl
+            .users
+            .iter()
+            .map(|u| (u.username.as_str(), u.roles.as_slice()));
+        write_acl(&mut out, "acl.", &self.acl.anonymous_roles, roles, users);
         out
     }
 }
@@ -759,6 +894,39 @@ roles = ["r", "admin"]
         let again = parse(&original.render()).unwrap();
         assert_eq!(again.security, original.security);
         assert_eq!(again.render(), original.render());
+    }
+
+    #[test]
+    fn acl_file_excludes_an_inline_acl() {
+        let s = parse("[acl]\nfile = \"/x/acl.toml\"\n").unwrap();
+        assert_eq!(s.security.acl_file, Some("/x/acl.toml".into()));
+        assert_eq!(parse(&s.render()).unwrap().security, s.security);
+        for inline in [
+            "anonymous_roles = []\n",
+            "[[acl.role]]\nname = \"r\"\n",
+            "[[acl.user]]\nname = \"u\"\n",
+        ] {
+            let text = format!("[acl]\nfile = \"a\"\n{inline}");
+            assert_eq!(line_of(&text), Some(2), "{text}");
+        }
+    }
+
+    #[test]
+    fn acl_document_round_trips_through_the_file_text() {
+        let text = "anonymous_roles = [\"r\"]\n\
+                    [[role]]\nname = \"r\"\nrules = [{ allow = \"read\", topic = \"a/\\\"q\\\"/#\" }, \
+                    { deny = true, topic = \"a/x\" }]\n\
+                    [[user]]\nname = \"u\"\nroles = [\"r\", \"admin\"]\n";
+        let rules = acl_from_toml("acl.toml", text).unwrap();
+        let (again, written) = acl_from_document(&acl_document(&rules)).unwrap();
+        assert_eq!(again, rules);
+        assert_eq!(acl_from_toml("acl.toml", &written).unwrap(), rules);
+        // The file's checks apply to documents too.
+        let mut bad = acl_document(&rules);
+        bad.roles[0].rules[0].deny = true;
+        assert!(acl_from_document(&bad).is_err(), "allow and deny");
+        assert!(acl_from_toml("acl.toml", "file = \"b\"\n").is_err());
+        assert!(acl_from_toml("acl.toml", "[[acl.role]]\nname = \"r\"\n").is_err());
     }
 
     #[test]

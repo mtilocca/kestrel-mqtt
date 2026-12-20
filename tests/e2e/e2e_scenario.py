@@ -9,6 +9,7 @@ Setup, as an operator does it: TLS only, a user per device created with
     controller                --QoS 2-->  plant/actuator-N/cmd
     actuator-N (Paho)         <--------   its own cmd; answers on plant/actuator-N/status (retained)
     late joiner `mosquitto_sub` (operator) reads every retained status
+    ops (role admin)          reads $SYS/kestrel/#, runs $CONTROL commands
 
 Attacks that must fail: anonymous login, a wrong password, plain TCP, a
 sensor writing another sensor's telemetry, the dashboard sending commands.
@@ -36,6 +37,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from harness import HOST, KESTREL, Client, SecureBroker  # noqa: E402
+from paho.mqtt.packettypes import PacketTypes  # noqa: E402
+from paho.mqtt.properties import Properties  # noqa: E402
 
 SENSORS = 8
 ACTUATORS = 3
@@ -43,7 +46,9 @@ ACTUATORS = 3
 # One password per user; a real operator would generate them.
 USERS = {f"sensor-{i}": f"s{i}-pw-{i * 7919}" for i in range(SENSORS)}
 USERS |= {f"actuator-{a}": f"a{a}-pw-{a * 104729}" for a in range(ACTUATORS)}
-USERS |= {"dashboard": "dash-pw-31337", "controller": "ctl-pw-2718", "operator": "op-pw-1414"}
+USERS |= {"dashboard": "dash-pw-31337", "controller": "ctl-pw-2718", "operator": "op-pw-1414",
+          "ops": "ops-pw-admin-1618"}
+ADDED_PASSWORD = "visitor-pw-added-over-mqtt"
 
 # Least privilege: each device only its own topics (`%u` = its user name).
 ACL = """
@@ -65,11 +70,15 @@ rules = [{ allow = "read", topic = "plant/+/telemetry" },
 [[acl.role]]
 name = "commander"
 rules = [{ allow = "write", topic = "plant/+/cmd" }]
-""" + "".join(f'''
+""" + '''
+[[acl.user]]
+name = "ops"
+roles = ["admin"]
+''' + "".join(f'''
 [[acl.user]]
 name = "{u}"
 roles = ["{"sensor" if u.startswith("sensor") else "actuator" if u.startswith("actuator") else "commander" if u == "controller" else "viewer"}"]
-''' for u in USERS)
+''' for u in USERS if u != "ops")
 
 results: list[tuple[str, bool, str]] = []
 
@@ -102,6 +111,59 @@ def client(broker: SecureBroker, user: str, **kw) -> Client:
     """A Paho client over TLS, logged in as `user`, client id = user name."""
     return Client(broker.tls_port, kw.pop("client_id", user), username=user,
                   password=USERS[user], ca_file=broker.ca_file, **kw)
+
+
+def admin_command(ops: Client, command: str, payload: dict) -> dict:
+    """One $CONTROL request (MQTT 5 request/response); the JSON reply."""
+    props = Properties(PacketTypes.PUBLISH)
+    props.ResponseTopic = "$CONTROL/kestrel/v1/reply/ops"
+    props.CorrelationData = command.encode()
+    before = len(ops.messages)
+    ops.publish(f"$CONTROL/kestrel/v1/{command}", json.dumps(payload), qos=1, properties=props)
+
+    def replies():
+        return [m for m in ops.messages[before:] if m.topic == props.ResponseTopic]
+
+    ops.wait(lambda: bool(replies()), 5, f"reply to {command}")
+    return json.loads(replies()[0].payload)
+
+
+def monitoring_and_admin(broker: SecureBroker, viewer: Client) -> None:
+    ops = client(broker, "ops")
+    ops.connect()
+    ops.subscribe("$SYS/kestrel/#")
+
+    def sys_values():
+        return {m.topic.removeprefix("$SYS/kestrel/"): m.payload for m in ops.messages
+                if m.topic.startswith("$SYS/")}
+
+    ops.wait(lambda: len(sys_values()) >= 22, 5, "the retained $SYS values")
+    values = sys_values()
+    check("$SYS: an admin reads the statistics (retained)",
+          values["clients/maximum"] == b"200" and values["version"].count(b".") == 2,
+          f"version {values['version'].decode()}")
+    check("$SYS: a viewer may not subscribe (0x87)",
+          viewer.subscribe("$SYS/kestrel/#") == [0x87])
+
+    check("admin subscribes to its reply topic",
+          ops.subscribe("$CONTROL/kestrel/v1/reply/ops") == [0])
+    reply = admin_command(ops, "clients/list", {})
+    ids = [c["client_id"] for c in reply["data"]["items"]]
+    check("$CONTROL clients/list shows who is connected",
+          reply["ok"] and {"dashboard", "controller", "ops"} <= set(ids), f"{ids}")
+
+    # A non-admin sends the same kind of request: nothing happens.
+    viewer.publish("$CONTROL/kestrel/v1/users/add",
+                   json.dumps({"username": "sneaky", "password": "sneaky-password"}), qos=1)
+    added = admin_command(ops, "users/add", {"username": "visitor", "password": ADDED_PASSWORD})
+    users = [u["username"] for u in admin_command(ops, "users/list", {})["data"]["items"]]
+    check("$CONTROL users/add works for the admin only",
+          added["ok"] and "visitor" in users and "sneaky" not in users)
+    visitor = Client(broker.tls_port, "visitor", username="visitor", password=ADDED_PASSWORD,
+                     ca_file=broker.ca_file)
+    check("the added user can log in at once (no reload)", visitor.connect()[1] == 0)
+    visitor.disconnect()
+    ops.disconnect()
 
 
 def sensor_loop(broker: SecureBroker, sensor: int, stop: threading.Event, sent: dict) -> None:
@@ -309,13 +371,17 @@ def main() -> int:
     else:
         check("mosquitto_sub not installed: retained check skipped", True)
 
+    print("== monitoring ($SYS) and admin ($CONTROL)")
+    monitoring_and_admin(broker, dash)
+
     print("== resources and logs")
     check("broker memory stayed small", peak_rss < 64 * 1024,
           f"RSS {rss_start} KiB at start, peak {peak_rss} KiB")
     log = broker.log()
     check("no payloads or passwords in the log",
           '"temp_c"' not in log and "valve" not in log
-          and not any(pw in log for pw in USERS.values()))
+          and not any(pw in log for pw in [*USERS.values(), ADDED_PASSWORD]))
+    check("admin changes are in the audit log", '"admin change"' in log and "users/add" in log)
     # The forged publish (sensor-1 -> sensor-2's topic) must leave a trace
     # naming the topic, so an operator can see the attempt (ADR-068).
     check("ACL refusal logged with its topic", "plant/sensor-2/telemetry" in log)
@@ -323,6 +389,28 @@ def main() -> int:
 
     dash.disconnect()
     controller.disconnect()
+
+    print("== restart: retained state and the dashboard's session survive (persistence)")
+    code = broker.stop()
+    check("broker exits 0 on SIGTERM before the restart", code == 0, f"exit {code}")
+    broker.start()
+    check("restart logged what it loaded", "persistence: on" in broker.log())
+    reader = client(broker, "operator")
+    reader.connect()
+    reader.subscribe("plant/+/status", 1)
+    time.sleep(1.0)
+    states = {m.topic: m.payload for m in reader.messages}
+    stopped = sum(1 for s in range(SENSORS) if states.get(f"plant/sensor-{s}/status") == b"stopped")
+    check("retained sensor status survived the restart", stopped == SENSORS, f"{stopped}/{SENSORS}")
+    check("retained actuator status survived the restart",
+          all(f"plant/actuator-{a}/status" in states for a in range(ACTUATORS)),
+          f"{sorted(states)}")
+    reader.disconnect()
+    dash = client(broker, "dashboard", clean_start=False, session_expiry=600)
+    present, _ = dash.connect()
+    check("the dashboard's session survived the restart", present is True)
+    dash.disconnect()
+
     # Last, because a failed login puts this address into backoff.
     wrong = Client(port, "sensor-0-again", username="sensor-0", password="guess",
                    ca_file=broker.ca_file)

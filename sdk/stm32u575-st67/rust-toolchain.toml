@@ -1,0 +1,5 @@
+# The pinned embassy revision uses a still unstable std feature, so nightly:
+# the one this example was last built with.
+[toolchain]
+channel = "nightly-2026-11-29"
+targets = ["thumbv8m.main-none-eabihf"]

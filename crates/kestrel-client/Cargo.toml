@@ -19,6 +19,8 @@ workspace = true
 default = []
 tokio = ["std", "dep:tokio", "dep:tokio-rustls", "dep:rustls", "dep:rustls-pki-types"]
 std = []
+# The `no_std` adapter for firmware (`embedded` module, ADR-072).
+embedded = ["dep:embedded-io-async", "dep:embassy-time", "dep:embassy-futures"]
 
 [dependencies]
 kestrel-codec.workspace = true
@@ -31,7 +33,24 @@ tokio-rustls = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 
+# Embedded adapter only (`embedded` feature). These match what embassy-net
+# and esp-hal use; all `no_std`, no allocator of their own.
+embedded-io-async = { version = "0.7", optional = true }
+embassy-time = { version = "0.5", optional = true }
+embassy-futures = { version = "0.1", optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
 [dev-dependencies]
+# Ourselves with the embedded adapter on, so `cargo test` covers it without
+# `--all-features`.
+kestrel-client = { path = ".", features = ["embedded", "tokio"] }
+# On Linux the tests give embassy-time a clock (`std`) and a timer queue that
+# works outside the embassy executor, and bridge tokio streams to
+# `embedded-io-async`.
+embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
+embedded-io-adapters = { version = "0.7", features = ["tokio-1"] }
 proptest.workspace = true
 # Certificates for the TLS tests (a test CA, server and client certificates).
 rcgen.workspace = true

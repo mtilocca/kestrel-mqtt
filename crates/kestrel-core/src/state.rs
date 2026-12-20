@@ -27,11 +27,16 @@ use tokio::time::Instant;
 
 use tokio::sync::oneshot;
 
-use crate::auth::{Action, Authorizer, Principal};
+use crate::admin::{ClientSummary, ListPage, SessionSummary, is_broker_topic, page_of};
+use crate::auth::{Action, AuthMethod, Authorizer, Principal};
 use crate::outbox::{Budget, Charge, Outbox, delivery_overhead, outbox};
+use crate::persist::{
+    Batch, Change, PersistSink, PersistStats, Persistence, Restored, RestoredSession,
+    SessionSnapshot, SubscriptionRecord, WillRecord, unix_now,
+};
 use crate::retained::{MemoryRetainedStore, RetainOutcome, RetainedStore};
 use crate::router::{ConnectError, RouterConfig};
-use crate::session::{MemorySessionStore, Pending, SessionStore, StoredSession};
+use crate::session::{MemorySessionStore, Pending, SessionStore, StoredSession, SubMeta};
 use crate::stats::RouterStats;
 use crate::types::{
     ClientId, Connected, ConnectionId, ConnectionState, Delivery, DisconnectReason, InflightStage,
@@ -48,6 +53,9 @@ const QUEUE_RETRY: Duration = Duration::from_millis(50);
 /// anyway (audit finding C4). The old connection is told to close at once
 /// and normally reports within its graceful-close time (≤ 1 s).
 const TAKEOVER_WAIT: Duration = Duration::from_secs(5);
+
+/// Most `$SYS` topics the router keeps (the broker publishes 17).
+const MAX_SYS_TOPICS: usize = 64;
 
 /// One subscription, as stored in the tree.
 #[derive(Debug)]
@@ -82,6 +90,9 @@ fn entry_key(client: &ClientId, filter: &TopicFilter) -> EntryKey {
 struct Online {
     connection: ConnectionId,
     outbox: Outbox,
+    /// For `clients/list`.
+    peer: Option<std::net::SocketAddr>,
+    since: Instant,
 }
 
 /// Memory accounting for stored subscriptions (ADR-028), in two parts:
@@ -159,6 +170,18 @@ impl<V> Deadlines<V> {
             Some(key) => self.by_deadline.remove(&key).is_some(),
             None => false,
         }
+    }
+
+    /// The deadline and value pending for `client`, if any.
+    fn get(&self, client: &ClientId) -> Option<(Instant, &V)> {
+        let key = self.by_client.get(client)?;
+        self.by_deadline.get(key).map(|(_, value)| (key.0, value))
+    }
+
+    /// Takes what's pending for `client` out without waiting for its time.
+    fn remove(&mut self, client: &ClientId) -> Option<V> {
+        let key = self.by_client.remove(client)?;
+        self.by_deadline.remove(&key).map(|(_, value)| value)
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -241,6 +264,22 @@ struct TakenOver {
     /// The session's owner, for the old connection's Will (checked when
     /// it is published).
     owner: Principal,
+    /// An admin deleted the session: it has ended, so even a delayed Will
+    /// is due at once (spec 3.1.3.2.2).
+    session_ended: bool,
+}
+
+/// What the router keeps to write its state to disk (ADR-084). The router
+/// only *collects* here; the sink's thread does the I/O.
+struct PersistState {
+    sink: Box<dyn PersistSink>,
+    stats: Arc<PersistStats>,
+    interval: Duration,
+    /// When the next flush is due; `None` while nothing changed.
+    next_flush: Option<Instant>,
+    /// Topics whose retained message changed since the last flush. A topic
+    /// retained 100 times a second appears once.
+    dirty_retained: HashSet<String>,
 }
 
 /// The router's state. Owned by exactly one task (the actor).
@@ -266,6 +305,10 @@ pub(crate) struct RouterState {
     /// with the tree's nodes, capped by `RouterConfig::max_subscription_bytes`.
     subscription_bytes: usize,
     retained: Box<dyn RetainedStore>,
+    /// The retained `$SYS` statistics, by topic. Kept apart from `retained`
+    /// so they never use up (or get refused by) the operator's
+    /// retained-message limits. At most [`MAX_SYS_TOPICS`].
+    sys: BTreeMap<String, Arc<Message>>,
     /// Delayed Wills, with the owner of the session they came from: a Will
     /// is checked against it when it is *published* (ADR-044).
     wills: Deadlines<(Message, Principal)>,
@@ -288,6 +331,8 @@ pub(crate) struct RouterState {
     /// Connects waiting for a taken-over connection's state, keyed by the
     /// *old* connection (see [`DeferredConnect`]).
     deferred: HashMap<ConnectionId, DeferredConnect>,
+    /// `Some` when sessions and retained messages are written to disk.
+    persist: Option<PersistState>,
 }
 
 // Hand-written: `Box<dyn ...>` has no `Debug`.
@@ -327,6 +372,7 @@ impl RouterState {
                 config.max_retained_messages,
                 config.max_retained_bytes,
             )),
+            sys: BTreeMap::new(),
             wills: Deadlines::default(),
             expiries: Deadlines::default(),
             backlog: HashSet::new(),
@@ -334,6 +380,7 @@ impl RouterState {
             share_cursors: HashMap::new(),
             taken_over: HashMap::new(),
             deferred: HashMap::new(),
+            persist: None,
         }
     }
 
@@ -364,6 +411,7 @@ impl RouterState {
             clean_start,
             expiry_secs,
             principal,
+            peer,
         } = request;
         self.wills.cancel(&client_id);
         self.expiries.cancel(&client_id);
@@ -377,6 +425,7 @@ impl RouterState {
                     client: Arc::clone(&client_id),
                     session_continues: !clean_start,
                     owner: principal.clone(),
+                    session_ended: false,
                 },
             );
         }
@@ -431,6 +480,8 @@ impl RouterState {
             Online {
                 connection,
                 outbox: tx,
+                peer,
+                since: now,
             },
         );
         self.flush(&client_id, now);
@@ -495,6 +546,7 @@ impl RouterState {
                     client: Arc::clone(&client_id),
                     session_continues: true,
                     owner: request.principal.clone(),
+                    session_ended: false,
                 },
             );
             self.deferred.insert(
@@ -680,7 +732,7 @@ impl RouterState {
             // cancelled because the client is back ([MQTT-3.1.3-9], ADR-022).
             if let Some(taken) = self.taken_over.remove(&connection) {
                 if let Some(will) = will
-                    && will.delay_secs == 0
+                    && (will.delay_secs == 0 || taken.session_ended)
                 {
                     self.publish_will(will.message, Some(&taken.owner));
                 }
@@ -738,9 +790,11 @@ impl RouterState {
         }
         let deadline = now + Duration::from_secs(u64::from(delay));
         match owner {
-            Some(owner) => self
-                .wills
-                .insert(client_id, deadline, (will.message, owner)),
+            Some(owner) => {
+                self.sessions.touch(&client_id);
+                self.wills
+                    .insert(client_id, deadline, (will.message, owner));
+            }
             // No session, so no owner to check against: deny (fail closed).
             None => self.stats.count_denied_will(),
         }
@@ -840,7 +894,7 @@ impl RouterState {
                 outcomes.push(SubscribeOutcome::NotAuthorized);
                 continue;
             }
-            let existed = session.filters.contains(&request.filter);
+            let existed = session.filters.contains_key(&request.filter);
             let cost = subscription_cost(&request.filter);
             // Worst case for this subscription: every level is a new node.
             let projected = self
@@ -864,8 +918,15 @@ impl RouterState {
                 .then(|| Arc::from(request.filter.as_str()));
             // Same filter again: `insert` replaces the old entry, so the new
             // options take over (spec 3.8.4).
+            // `insert` replaces the options of an existing filter too.
+            session.filters.insert(
+                request.filter.clone(),
+                SubMeta {
+                    options: request.options,
+                    identifier: request.identifier,
+                },
+            );
             if !existed {
-                session.filters.insert(request.filter.clone());
                 self.subscription_bytes = self.subscription_bytes.saturating_add(cost);
             }
             self.tree.insert(
@@ -890,7 +951,7 @@ impl RouterState {
                 };
             if send_retained && let Some(online) = self.online.get(&client_id) {
                 send_retained_messages(
-                    self.retained.as_ref(),
+                    (self.retained.as_ref(), &self.sys),
                     &request,
                     (self.authorizer.as_ref(), &owner),
                     &online.outbox,
@@ -919,7 +980,7 @@ impl RouterState {
         filters
             .into_iter()
             .map(|filter| {
-                let existed = session.filters.remove(&filter);
+                let existed = session.filters.remove(&filter).is_some();
                 if existed {
                     self.tree.remove(&filter, &entry_key(&client_id, &filter));
                     if filter.is_shared() {
@@ -936,9 +997,13 @@ impl RouterState {
 
     /// Removes all of `client`'s subscriptions from the tree. Returns the
     /// bytes they were charged (`subscription_cost`).
-    fn remove_filters(&mut self, client: &ClientId, filters: HashSet<TopicFilter>) -> usize {
+    fn remove_filters(
+        &mut self,
+        client: &ClientId,
+        filters: HashMap<TopicFilter, SubMeta>,
+    ) -> usize {
         let mut freed = 0usize;
-        for filter in filters {
+        for filter in filters.into_keys() {
             self.tree.remove(&filter, &entry_key(client, &filter));
             if filter.is_shared() {
                 self.share_cursors.remove(filter.as_str());
@@ -953,14 +1018,48 @@ impl RouterState {
     /// Stores a retained message if RETAIN is set, and fans the message out:
     /// one delivery per matching client, one per matching shared
     /// subscription (to one of its members, round-robin).
+    ///
+    /// Nothing is ever published to `$SYS` or `$CONTROL` this way (the
+    /// connection refuses it first; this is the second lock): `$SYS` comes
+    /// in through [`publish_sys`](Self::publish_sys), `$CONTROL` never.
     pub(crate) fn publish(&mut self, message: Message) {
+        if is_broker_topic(message.topic.as_str()) {
+            self.stats.count_dropped(1);
+            return;
+        }
         // One allocation for all subscribers: each delivery clones the `Arc`
         // (a pointer and a counter increment), never the payload.
         let message = Arc::new(message);
-        if message.retain && self.retained.set(Arc::clone(&message)) == RetainOutcome::Refused {
-            self.stats.count_retained_refused();
+        if message.retain {
+            if let Some(persist) = &mut self.persist {
+                persist
+                    .dirty_retained
+                    .insert(message.topic.as_str().to_owned());
+            }
+            if self.retained.set(Arc::clone(&message)) == RetainOutcome::Refused {
+                self.stats.count_retained_refused();
+            }
         }
+        self.fan_out(&message);
+    }
 
+    /// The broker's own statistics: kept (as retained messages, in `sys`)
+    /// and delivered to subscribers, each checked against the ACL as usual.
+    pub(crate) fn publish_sys(&mut self, messages: Vec<Message>) {
+        for message in messages {
+            let message = Arc::new(message);
+            let topic = message.topic.as_str();
+            if !topic.starts_with("$SYS/")
+                || (self.sys.len() >= MAX_SYS_TOPICS && !self.sys.contains_key(topic))
+            {
+                continue;
+            }
+            self.sys.insert(topic.to_owned(), Arc::clone(&message));
+            self.fan_out(&message);
+        }
+    }
+
+    fn fan_out(&mut self, message: &Arc<Message>) {
         // Group matches: a client with several matching filters gets the
         // message once, with all their Subscription Identifiers and the
         // highest granted QoS (spec 3.3.4); a shared subscription gets it
@@ -1001,13 +1100,13 @@ impl RouterState {
                 self.authorizer.as_ref(),
                 &self.stats,
                 &target.owner,
-                &message,
+                message,
             ) {
                 continue;
             }
             target.identifiers.sort_unstable();
             let delivery = Delivery {
-                message: Arc::clone(&message),
+                message: Arc::clone(message),
                 qos: message.qos.min(target.qos),
                 // Spec 3.3.1.3: RETAIN is cleared on normal delivery unless
                 // the subscription asked for Retain As Published.
@@ -1017,7 +1116,7 @@ impl RouterState {
             self.deliver_to(&client_id, delivery, &charges);
         }
         for (share, members) in groups {
-            self.deliver_shared(&share, members, &message, &charges);
+            self.deliver_shared(&share, members, message, &charges);
         }
     }
 
@@ -1131,8 +1230,12 @@ impl RouterState {
         }
         if delivery.qos == QoS::AtMostOnce {
             // QoS 0 isn't queued (ADR-031): it's "at most once", and queuing
-            // it would let idle sessions hoard memory.
-            self.stats.count_dropped(1);
+            // it would let idle sessions hoard memory. Statistics an offline
+            // client missed aren't counted: a fresh value is retained anyway,
+            // and they would inflate the drop counter every interval.
+            if online.is_some() || !is_broker_topic(delivery.message.topic.as_str()) {
+                self.stats.count_dropped(1);
+            }
             return false;
         }
         if online.is_none() && !persistent {
@@ -1231,11 +1334,13 @@ impl RouterState {
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         let retry = self.next_retry.filter(|_| !self.backlog.is_empty());
         let takeover = self.deferred.values().map(|d| d.deadline).min();
+        let flush = self.persist.as_ref().and_then(|p| p.next_flush);
         [
             self.wills.next_deadline(),
             self.expiries.next_deadline(),
             retry,
             takeover,
+            flush,
         ]
         .into_iter()
         .flatten()
@@ -1258,6 +1363,14 @@ impl RouterState {
         for old in late {
             self.complete_deferred(old, None, now);
         }
+        if self
+            .persist
+            .as_ref()
+            .and_then(|p| p.next_flush)
+            .is_some_and(|at| at <= now)
+        {
+            self.persist_flush(now);
+        }
         self.publish_due_wills(now);
         for (client, ()) in self.expiries.take_due(now) {
             if !self.online.contains_key(&client) {
@@ -1278,6 +1391,167 @@ impl RouterState {
         }
     }
 
+    // ----- admin (ADR-080) ---------------------------------------------------
+
+    /// Connected clients after `after`, at most `limit`.
+    pub(crate) fn list_clients(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        now: Instant,
+    ) -> ListPage<ClientSummary> {
+        let (ids, more) = page_of(self.online.keys(), after, limit);
+        let items = ids
+            .into_iter()
+            .filter_map(|id| {
+                let online = self.online.get(id)?;
+                let session = self.sessions.get(id)?;
+                Some(ClientSummary {
+                    client_id: Arc::clone(id),
+                    username: session.owner.username.clone(),
+                    peer: online.peer,
+                    connected_for: now.saturating_duration_since(online.since),
+                    subscriptions: session.filters.len(),
+                })
+            })
+            .collect();
+        ListPage { items, more }
+    }
+
+    /// Sessions (online and offline) after `after`, at most `limit`.
+    pub(crate) fn list_sessions(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> ListPage<SessionSummary> {
+        // Every session is persistent or online (or both).
+        let ids = self.persistent.iter().chain(
+            self.online
+                .keys()
+                .filter(|id| !self.persistent.contains(*id)),
+        );
+        let (ids, more) = page_of(ids, after, limit);
+        let items = ids
+            .into_iter()
+            .filter_map(|id| {
+                let session = self.sessions.get(id)?;
+                Some(SessionSummary {
+                    client_id: Arc::clone(id),
+                    username: session.owner.username.clone(),
+                    connected: self.online.contains_key(id),
+                    expiry_secs: session.expiry_secs,
+                    queued: session.queued(),
+                    subscriptions: session.filters.len(),
+                })
+            })
+            .collect();
+        ListPage { items, more }
+    }
+
+    /// Tells a connected client's connection to close (`0x98`). `false` if
+    /// no such client is connected. Its session stays, as on any disconnect.
+    pub(crate) fn kick(&mut self, client: &str) -> bool {
+        let Some(online) = self.online.get(client) else {
+            return false;
+        };
+        online
+            .outbox
+            .disconnect(DisconnectReason::AdministrativeAction);
+        true
+    }
+
+    /// Disconnects every client logged in with this password user name
+    /// (`0x98`), for a deleted user or a changed password (ADR-083). With
+    /// `forget_sessions` their sessions also end, offline ones included, so a
+    /// user created later with the same name can't resume them; without it
+    /// the sessions stay for the user's next login. Returns how many
+    /// sessions were affected.
+    pub(crate) fn kick_user(
+        &mut self,
+        username: &str,
+        forget_sessions: bool,
+        now: Instant,
+    ) -> usize {
+        // Every session is persistent or online (or both), as in
+        // `list_sessions`. Collect the ids first: ending a session changes
+        // the sets we are reading.
+        let owned: Vec<ClientId> = self
+            .persistent
+            .iter()
+            .chain(self.online.keys())
+            .filter(|id| {
+                self.sessions.get(id).is_some_and(|s| {
+                    s.owner.method == AuthMethod::Password
+                        && s.owner.username.as_deref() == Some(username)
+                })
+            })
+            .cloned()
+            .collect::<HashSet<ClientId>>()
+            .into_iter()
+            .collect();
+        for id in &owned {
+            if forget_sessions {
+                self.delete_session(id, now);
+            } else {
+                self.kick(id);
+            }
+        }
+        owned.len()
+    }
+
+    /// Ends a session now: disconnects its client, forgets subscriptions and
+    /// queued messages, publishes its Will. `false` if there is none.
+    pub(crate) fn delete_session(&mut self, client: &str, now: Instant) -> bool {
+        let client: ClientId = client.into();
+        // A connect waiting for this id's old state: answer it first.
+        let waiting: Vec<ConnectionId> = self
+            .deferred
+            .iter()
+            .filter(|(_, d)| d.client == client)
+            .map(|(old, _)| *old)
+            .collect();
+        for old in waiting {
+            self.complete_deferred(old, None, now);
+        }
+        let Some(owner) = self.sessions.get(&client).map(|s| s.owner.clone()) else {
+            return false;
+        };
+        if let Some(online) = self.online.remove(&client) {
+            online
+                .outbox
+                .disconnect(DisconnectReason::AdministrativeAction);
+            self.connections.remove(&online.connection);
+            self.taken_over.insert(
+                online.connection,
+                TakenOver {
+                    client: Arc::clone(&client),
+                    session_continues: false,
+                    owner,
+                    session_ended: true,
+                },
+            );
+        }
+        let pending_will = self.wills.remove(&client);
+        self.discard_session(&client);
+        if let Some((message, owner)) = pending_will {
+            self.publish_will(message, Some(&owner));
+        }
+        true
+    }
+
+    /// Copies the current sizes into the shared counters, for `$SYS` and
+    /// `stats`. Called after every command and timer.
+    pub(crate) fn update_gauges(&self) {
+        self.stats.set_sessions(self.sessions.len());
+        self.stats.set_gauges(
+            self.online.len(),
+            self.retained.len(),
+            self.retained.bytes(),
+            self.subscription_bytes
+                .saturating_add(self.tree.node_count().saturating_mul(NODE_COST)),
+        );
+    }
+
     /// When the next delayed will is due, if any.
     #[cfg(test)]
     pub(crate) fn next_will_deadline(&self) -> Option<Instant> {
@@ -1286,7 +1560,9 @@ impl RouterState {
 
     /// Publishes every will due at `now`.
     pub(crate) fn publish_due_wills(&mut self, now: Instant) {
-        for (_client, (message, owner)) in self.wills.take_due(now) {
+        for (client, (message, owner)) in self.wills.take_due(now) {
+            // The Will is part of the stored session: write it again.
+            self.sessions.touch(&client);
             self.publish_will(message, Some(&owner));
         }
     }
@@ -1295,10 +1571,11 @@ impl RouterState {
     /// checked now, with the current rules (ADR-044). `None` (owner
     /// unknown) is denied.
     fn publish_will(&mut self, message: Message, owner: Option<&Principal>) {
-        let allowed = owner.is_some_and(|owner| {
-            self.authorizer
-                .authorize(owner, Action::Publish, message.topic.as_str())
-        });
+        let allowed = !is_broker_topic(message.topic.as_str())
+            && owner.is_some_and(|owner| {
+                self.authorizer
+                    .authorize(owner, Action::Publish, message.topic.as_str())
+            });
         if !allowed {
             self.stats.count_denied_will();
             return;
@@ -1374,7 +1651,7 @@ fn may_receive(
     reason = "one call site; the arguments are disjoint borrows of RouterState fields"
 )]
 fn send_retained_messages(
-    retained: &dyn RetainedStore,
+    (retained, sys): (&dyn RetainedStore, &BTreeMap<String, Arc<Message>>),
     request: &SubscriptionRequest,
     (authorizer, owner): (&dyn Authorizer, &Principal),
     outbox: &Outbox,
@@ -1383,7 +1660,9 @@ fn send_retained_messages(
     max_visits: usize,
     now: Instant,
 ) {
-    retained.for_each_matching(&request.filter, max_visits, &mut |message| {
+    // A closure in a variable, so the retained store and the `$SYS` map can
+    // both feed it.
+    let mut replay = |message: &Arc<Message>| {
         if expired(message, now) {
             stats.count_expired();
             return true; // skip it, keep looking
@@ -1411,12 +1690,323 @@ fn send_retained_messages(
             stats.count_dropped(1);
             false
         }
-    });
+    };
+    retained.for_each_matching(&request.filter, max_visits, &mut replay);
+    for message in sys.values() {
+        if kestrel_topic::matches(&request.filter, &message.topic) && !replay(message) {
+            break;
+        }
+    }
 }
 
 // Authorisation tests (ADR-044 paths), in src/state/authz_tests.rs.
+// ----- persistence (ADR-084) ---------------------------------------------------
+
+/// What [`RouterState::enable_persistence`] loaded, for the startup log.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RestoreReport {
+    pub(crate) retained: usize,
+    pub(crate) sessions: usize,
+    /// Records that did not fit the memory budgets (the oldest go first).
+    pub(crate) dropped: usize,
+}
+
+impl RouterState {
+    /// Loads what the file had into the (still empty) state and starts
+    /// collecting changes for the disk. Called once, before the router
+    /// handles its first command, so before any client can connect.
+    pub(crate) fn enable_persistence(
+        &mut self,
+        persistence: Persistence,
+        now: Instant,
+    ) -> RestoreReport {
+        let Persistence {
+            restored,
+            sink,
+            stats,
+            flush_interval,
+        } = persistence;
+        let Restored {
+            retained,
+            sessions,
+            file_topics,
+            file_sessions,
+        } = restored;
+        self.stats.set_persist(Arc::clone(&stats));
+        self.sessions = Box::new(MemorySessionStore::tracking(file_sessions));
+
+        let mut report = RestoreReport::default();
+        for message in retained {
+            // Newest first, so when the retained limits are smaller than
+            // before, the oldest are the ones refused.
+            if self.retained.set(Arc::new(message)) == RetainOutcome::Refused {
+                report.dropped = report.dropped.saturating_add(1);
+            } else {
+                report.retained = report.retained.saturating_add(1);
+            }
+        }
+        for session in sessions {
+            if self.restore_session(session, now) {
+                report.sessions = report.sessions.saturating_add(1);
+            } else {
+                report.dropped = report.dropped.saturating_add(1);
+            }
+        }
+        self.sessions.settle();
+        // Records the file has but the state doesn't (expired, refused):
+        // delete them at the first flush.
+        let dirty_retained: HashSet<String> = file_topics
+            .into_iter()
+            .filter(|topic| self.retained.get(topic).is_none())
+            .collect();
+        stats.count_dropped(u64::try_from(report.dropped).unwrap_or(u64::MAX));
+        self.persist = Some(PersistState {
+            sink,
+            stats,
+            interval: flush_interval,
+            next_flush: None,
+            dirty_retained,
+        });
+        self.persist_arm(now);
+        report
+    }
+
+    /// Puts one stored session back, offline: subscriptions in the tree,
+    /// queue and QoS state in the session, its expiry and Will as timers.
+    /// `false` = refused (limits, expired).
+    fn restore_session(&mut self, restored: RestoredSession, now: Instant) -> bool {
+        let RestoredSession {
+            client_id,
+            snapshot,
+            remaining_secs,
+            will,
+            ..
+        } = restored;
+        let SessionSnapshot {
+            owner,
+            expiry_secs,
+            subscriptions,
+            outbound,
+            inbound_awaiting_pubrel,
+            queue,
+            ..
+        } = snapshot;
+        let expiry = expiry_secs.min(self.config.max_session_expiry_secs);
+        if expiry == 0
+            || remaining_secs == 0
+            || self.persistent.len() >= self.config.max_persistent_sessions
+            || self.sessions.get(&client_id).is_some()
+        {
+            return false;
+        }
+        self.sessions.insert(
+            Arc::clone(&client_id),
+            StoredSession::new(expiry, owner.clone()),
+        );
+        self.persistent.insert(Arc::clone(&client_id));
+        for subscription in subscriptions {
+            self.restore_subscription(&client_id, &owner, subscription);
+        }
+        // The same path a disconnect takes: charges the budgets, caps the
+        // queue, puts the queued deliveries back in order.
+        self.store_state(
+            &client_id,
+            ConnectionState {
+                outbound,
+                inbound_awaiting_pubrel,
+                unsent: queue,
+                session_expiry: None,
+            },
+        );
+        let remaining = remaining_secs.min(u64::from(expiry));
+        self.expiries.insert(
+            Arc::clone(&client_id),
+            now + Duration::from_secs(remaining),
+            (),
+        );
+        if let Some((message, due_in_secs)) = will
+            && self.wills.len() < self.config.max_pending_wills
+        {
+            self.wills.insert(
+                client_id,
+                now + Duration::from_secs(due_in_secs),
+                (message, owner),
+            );
+        }
+        true
+    }
+
+    /// One stored subscription back in the tree, under the same limits as a
+    /// SUBSCRIBE (anything over them is skipped).
+    fn restore_subscription(
+        &mut self,
+        client: &ClientId,
+        owner: &Principal,
+        subscription: SubscriptionRecord,
+    ) {
+        let SubscriptionRecord {
+            filter,
+            options,
+            identifier,
+        } = subscription;
+        let Some(session) = self.sessions.get_mut(client) else {
+            return;
+        };
+        let cost = subscription_cost(&filter);
+        let projected = self
+            .subscription_bytes
+            .saturating_add(self.tree.node_count().saturating_mul(NODE_COST))
+            .saturating_add(cost)
+            .saturating_add(filter.levels().count().saturating_mul(NODE_COST));
+        if session.filters.contains_key(&filter)
+            || session.filters.len() >= self.config.max_subscriptions_per_client
+            || projected > self.config.max_subscription_bytes
+        {
+            return;
+        }
+        session.filters.insert(
+            filter.clone(),
+            SubMeta {
+                options,
+                identifier,
+            },
+        );
+        self.subscription_bytes = self.subscription_bytes.saturating_add(cost);
+        let share: Option<Arc<str>> = filter.is_shared().then(|| Arc::from(filter.as_str()));
+        self.tree.insert(
+            &filter,
+            entry_key(client, &filter),
+            Entry {
+                client: Arc::clone(client),
+                options,
+                identifier,
+                share,
+                owner: owner.clone(),
+            },
+        );
+    }
+
+    /// Plans the next flush if something changed and none is planned. The
+    /// router calls it after every command.
+    pub(crate) fn persist_arm(&mut self, now: Instant) {
+        let changed = self.sessions.has_changes();
+        let Some(persist) = &mut self.persist else {
+            return;
+        };
+        if persist.next_flush.is_none() && (changed || !persist.dirty_retained.is_empty()) {
+            persist.stats.mark_unflushed();
+            persist.next_flush = Some(now + persist.interval);
+        }
+    }
+
+    /// Hands the changes since the last flush to the writer thread, unless
+    /// it is still busy with the previous batch (then try again soon: the
+    /// changes just keep merging in the dirty sets).
+    fn persist_flush(&mut self, now: Instant) {
+        let Some(persist) = &mut self.persist else {
+            return;
+        };
+        persist.next_flush = None;
+        if !persist.sink.ready() {
+            // At least 20 ms, so `every-write` (interval 0) doesn't spin.
+            persist.next_flush = Some(now + persist.interval.max(Duration::from_millis(20)));
+            return;
+        }
+        let batch = self.collect_batch(now);
+        if let Some(persist) = &mut self.persist
+            && !batch.changes.is_empty()
+        {
+            persist.sink.submit(batch);
+        }
+    }
+
+    /// Final flush at shutdown: waits until it is written. Persistence is
+    /// off afterwards (the router carries on in memory).
+    pub(crate) fn persist_finish(&mut self, now: Instant) {
+        if self.persist.is_none() {
+            return;
+        }
+        let batch = self.collect_batch(now);
+        if let Some(mut persist) = self.persist.take() {
+            persist.sink.finish(batch);
+        }
+    }
+
+    /// Owned copies of everything that changed (the router's state is not
+    /// touched again by the writer).
+    fn collect_batch(&mut self, now: Instant) -> Batch {
+        let saved_at_unix = unix_now();
+        let topics = self
+            .persist
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.dirty_retained))
+            .unwrap_or_default();
+        let mut changes = Vec::new();
+        for topic in topics {
+            changes.push(match self.retained.get(&topic) {
+                Some(message) => Change::PutRetained(message),
+                None => Change::DeleteRetained(topic),
+            });
+        }
+        let (write, delete) = self.sessions.take_changes();
+        for id in write {
+            if let Some(snapshot) = self.snapshot_session(&id, now, saved_at_unix) {
+                changes.push(Change::PutSession(id, Box::new(snapshot)));
+            }
+        }
+        changes.extend(delete.into_iter().map(Change::DeleteSession));
+        Batch {
+            changes,
+            saved_at_unix,
+        }
+    }
+
+    fn snapshot_session(
+        &self,
+        client: &ClientId,
+        now: Instant,
+        now_unix: u64,
+    ) -> Option<SessionSnapshot> {
+        let session = self.sessions.get(client)?;
+        if session.expiry_secs == 0 {
+            return None;
+        }
+        // Instants don't survive the process: store wall-clock seconds.
+        let at = |deadline: Instant| {
+            now_unix.saturating_add(deadline.saturating_duration_since(now).as_secs())
+        };
+        Some(SessionSnapshot {
+            owner: session.owner.clone(),
+            expiry_secs: session.expiry_secs,
+            expires_at_unix: self.expiries.get(client).map(|(deadline, ())| at(deadline)),
+            subscriptions: session
+                .filters
+                .iter()
+                .map(|(filter, meta)| SubscriptionRecord {
+                    filter: filter.clone(),
+                    options: meta.options,
+                    identifier: meta.identifier,
+                })
+                .collect(),
+            outbound: session.state.outbound.clone(),
+            inbound_awaiting_pubrel: session.state.inbound_awaiting_pubrel.clone(),
+            queue: session.queue.iter().map(|p| p.delivery.clone()).collect(),
+            will: self
+                .wills
+                .get(client)
+                .map(|(deadline, (message, _owner))| WillRecord {
+                    message: message.clone(),
+                    due_at_unix: at(deadline),
+                }),
+        })
+    }
+}
+
 #[cfg(test)]
 mod authz_tests;
+
+#[cfg(test)]
+mod persist_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1484,6 +2074,7 @@ mod tests {
             clean_start: false,
             expiry_secs,
             principal: crate::Principal::default(),
+            peer: None,
         }
     }
 
@@ -2011,6 +2602,7 @@ mod tests {
             clean_start: true,
             expiry_secs: 3600,
             principal: crate::Principal::default(),
+            peer: None,
         };
         let mut connected =
             s.connect_session("dev".into(), ConnectionId::new(), request, Instant::now());

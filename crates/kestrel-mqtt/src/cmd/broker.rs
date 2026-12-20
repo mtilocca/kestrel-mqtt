@@ -18,13 +18,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use kestrel_broker::Listener;
 use kestrel_broker::tls::TlsServer;
+use kestrel_broker::{AdminConfig, Listener};
 
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use crate::admin_backend::Backend;
 use crate::config::{self, Format, Level, Settings, Size, human};
+#[cfg(feature = "persistence")]
+use crate::config::{PersistOnCorrupt, PersistSync};
 use crate::security::{self, Mode, Security, SetupError};
 
 /// Exit code for configuration errors (sysexits-style "usage" code 2, so
@@ -120,10 +123,20 @@ fn print_version() {
     println!("commit:   {}", env!("KESTREL_GIT_HASH"));
     println!("target:   {}", env!("KESTREL_TARGET"));
     println!("profile:  {}", env!("KESTREL_PROFILE"));
-    // No optional cargo features yet; this line lists what the build can do.
+    // This line lists what the build can do.
     println!(
-        "features: mqtt5, qos0-2, sessions (in memory), tls 1.2/1.3 (rustls + ring), \
-         mtls + crl, argon2id passwords, acl"
+        "features: mqtt5, qos0-2, sessions, tls 1.2/1.3 (rustls + ring), \
+         mtls + crl, argon2id passwords, acl, $SYS, $CONTROL admin{}{}",
+        if cfg!(feature = "persistence") {
+            ", persistence (redb)"
+        } else {
+            ""
+        },
+        if cfg!(feature = "metrics") {
+            ", prometheus metrics"
+        } else {
+            ""
+        }
     );
 }
 
@@ -181,6 +194,20 @@ fn check_config(settings: &Settings) -> ExitCode {
             "# WARNING: more than memory.memory_target ({})",
             Size(target)
         );
+    }
+    let p = &settings.persistence;
+    if p.enabled {
+        println!(
+            "# persistence: on, file {}, sync {}, flush every {}",
+            persistence_path(settings).map_or_else(
+                || "<no state directory: off>".to_owned(),
+                |path| path.display().to_string()
+            ),
+            p.sync.name(),
+            config::Dur(p.flush_interval)
+        );
+    } else {
+        println!("# persistence: off (nothing survives a restart)");
     }
     println!("# environment overrides (CLI flags > env > file > defaults):");
     for (name, meaning) in config::ENV_VARS {
@@ -266,6 +293,10 @@ fn warn_insecure(settings: &Settings, prepared: &security::Prepared) {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "the startup sequence reads top to bottom"
+)]
 async fn serve(settings: Settings, common: CommonArgs) -> ExitCode {
     // Signal handlers are installed *first*, before the security setup (dev
     // credentials and the dummy hash take a moment), so a SIGTERM arriving
@@ -319,17 +350,47 @@ async fn serve(settings: Settings, common: CommonArgs) -> ExitCode {
         acl_users = prepared.rules.users.len(),
         "security"
     );
-    let security = match Security::start(&settings, prepared) {
+    let started = Security::start(&settings, &prepared);
+    let security = match started {
         Ok(security) => security,
         Err(err) => return setup_failed(&err),
     };
+    // Reload and the admin commands share one object (ADR-080).
+    let reread = common.clone();
+    let backend = Arc::new(Backend::new(
+        security.clone(),
+        Box::new(move || self::settings(&reread)),
+        &settings,
+        &prepared,
+    ));
+    // Load what the last run left, before any listener opens (ADR-084).
+    let persistence = match start_persistence(&settings, &prepared) {
+        Ok(slot) => slot,
+        Err(code) => return code,
+    };
+    let metrics_bind = settings.metrics_bind;
     let mut config = settings.broker;
+    config.persistence = persistence;
     // The same ACL `Arc` for connections and router (`serve_listeners`
     // hands `connection.authorizer` to the router): one check, every path.
     config.connection.authorizer = security.acl.clone();
     config.connection.authenticator = security.authenticator.clone();
+    config.admin = Some(AdminConfig {
+        backend: backend.clone(),
+        authenticator: security.authenticator.clone(),
+    });
+    #[cfg(feature = "metrics")]
+    if let Some(addr) = metrics_bind {
+        let Some(listener) = listen_metrics(addr).await else {
+            return ExitCode::FAILURE;
+        };
+        config.metrics = Some(listener);
+    }
+    // Without the feature the config refuses `metrics.bind`.
+    #[cfg(not(feature = "metrics"))]
+    let _ = metrics_bind;
 
-    if let Err(err) = watch_reload(common, security.clone()) {
+    if let Err(err) = watch_reload(backend) {
         error!(%err, "could not install the SIGHUP handler");
         return ExitCode::FAILURE;
     }
@@ -359,6 +420,112 @@ async fn serve(settings: Settings, common: CommonArgs) -> ExitCode {
     kestrel_broker::serve_listeners(listeners, config, shutdown).await;
     info!("Kestrel stopped");
     ExitCode::SUCCESS
+}
+
+/// The persistence file: `persistence.path`, else `<state dir>/kestrel.redb`.
+/// `None` = there is no state directory to put it in.
+fn persistence_path(settings: &Settings) -> Option<PathBuf> {
+    settings.persistence.path.clone().or_else(|| {
+        settings
+            .security
+            .state_dir
+            .clone()
+            .or_else(|| crate::dev_credentials::default_state_dir(&env_var))
+            .map(|dir| dir.join("kestrel.redb"))
+    })
+}
+
+/// Opens the persistence file and loads it (ADR-084). `Ok(None)`: running
+/// from memory only (off, or the disk can't be used: logged). `Err`: do not
+/// start (a newer file format, the file in use, or `on_corrupt = "fail"`).
+#[cfg(feature = "persistence")]
+fn start_persistence(
+    settings: &Settings,
+    prepared: &security::Prepared,
+) -> Result<Option<kestrel_core::PersistenceSlot>, ExitCode> {
+    use kestrel_broker::persistence::{self, OnCorrupt, StoreConfig, SyncMode};
+    let p = &settings.persistence;
+    if !p.enabled {
+        warn!(
+            "persistence: off (persistence.enabled = false): sessions, queued messages and retained messages are lost at every restart"
+        );
+        return Ok(None);
+    }
+    let Some(path) = persistence_path(settings) else {
+        error!(
+            "persistence: no state directory (set state_dir, KESTREL_STATE_DIR or \
+             persistence.path); running without persistence"
+        );
+        return Ok(None);
+    };
+    let store = StoreConfig {
+        path: path.clone(),
+        sync: match p.sync {
+            PersistSync::Interval => SyncMode::Interval,
+            PersistSync::EveryWrite => SyncMode::EveryWrite,
+            PersistSync::Never => SyncMode::Never,
+        },
+        flush_interval: p.flush_interval,
+        max_bytes: p.max_bytes,
+        on_corrupt: match p.on_corrupt {
+            PersistOnCorrupt::MoveAside => OnCorrupt::MoveAside,
+            PersistOnCorrupt::Fail => OnCorrupt::Fail,
+        },
+    };
+    // A user deleted from the password file while the broker was down loses
+    // their sessions (ADR-083); other owners can't be checked here.
+    let keep = |owner: &kestrel_core::Principal| match (owner.method, owner.username.as_deref()) {
+        (kestrel_core::AuthMethod::Password, Some(user)) => prepared.passwords.get(user).is_some(),
+        _ => true,
+    };
+    match persistence::open(&store, &keep) {
+        Ok(Some(loaded)) => {
+            info!(
+                path = %path.display(),
+                sync = p.sync.name(),
+                flush_interval = %config::Dur(p.flush_interval),
+                max_bytes = %Size(p.max_bytes),
+                stored_sessions = loaded.restored.sessions.len(),
+                stored_retained = loaded.restored.retained.len(),
+                "persistence: on"
+            );
+            Ok(Some(kestrel_core::PersistenceSlot::new(loaded)))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => {
+            error!(%err, path = %path.display(), "persistence: cannot start");
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+#[cfg(not(feature = "persistence"))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "same signature as the build with the feature"
+)]
+fn start_persistence(
+    _settings: &Settings,
+    _prepared: &security::Prepared,
+) -> Result<Option<kestrel_core::PersistenceSlot>, ExitCode> {
+    Ok(None)
+}
+
+/// Binds `metrics.bind`; `None` = it can't be (logged).
+#[cfg(feature = "metrics")]
+async fn listen_metrics(addr: SocketAddr) -> Option<Arc<tokio::net::TcpListener>> {
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            error!(%err, address = %addr, "could not listen (metrics)");
+            return None;
+        }
+    };
+    if !addr.ip().is_loopback() {
+        warn!(address = %addr, "metrics.bind: the statistics are readable by anyone who can reach this address (no authentication)");
+    }
+    info!(address = %addr, "Prometheus metrics on /metrics");
+    Some(Arc::new(listener))
 }
 
 /// Binds one configured listener address (ADR-070): `127.0.0.1:PORT` also
@@ -399,30 +566,17 @@ async fn listen(addr: SocketAddr, what: &'static str) -> Option<Vec<tokio::net::
 /// The config file is read again with the same flags; only those parts
 /// change (listeners, limits and budgets need a restart).
 #[cfg(unix)]
-fn watch_reload(common: CommonArgs, security: Security) -> std::io::Result<()> {
+fn watch_reload(backend: Arc<Backend>) -> std::io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut hangup = signal(SignalKind::hangup())?;
     tokio::spawn(async move {
         while hangup.recv().await.is_some() {
             info!("SIGHUP: reloading certificates, CRLs, password file and ACL");
-            let common = common.clone();
-            let security = security.clone();
+            let backend = Arc::clone(&backend);
             // Reading files and building the TLS config is blocking work:
             // keep it off the async threads.
-            let result = tokio::task::spawn_blocking(move || {
-                let settings = settings(&common).map_err(|e| SetupError::Config(e.to_string()))?;
-                let prepared = security::prepare(&settings, &env_var, Mode::Create)?;
-                let summary = (prepared.passwords.len(), prepared.rules.roles.len());
-                security.reload(prepared)?;
-                Ok::<_, SetupError>(summary)
-            })
-            .await;
-            match result {
-                Ok(Ok((users, roles))) => info!(
-                    password_users = users,
-                    acl_roles = roles,
-                    "reload done (listener, limits and budget changes need a restart)"
-                ),
+            match tokio::task::spawn_blocking(move || backend.reload_from_disk()).await {
+                Ok(Ok(())) => {} // logged by the backend
                 Ok(Err(err)) => {
                     error!(%err, "reload failed; the previous configuration stays in use");
                 }
@@ -436,7 +590,7 @@ fn watch_reload(common: CommonArgs, security: Security) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn watch_reload(_common: CommonArgs, _security: Security) -> std::io::Result<()> {
+fn watch_reload(_backend: Arc<Backend>) -> std::io::Result<()> {
     Ok(())
 }
 

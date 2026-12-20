@@ -27,6 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
+use crate::admin::{ClientSummary, ListPage, SessionSummary};
 use crate::outbox::{OutboxLimits, OutboxReceiver};
 use crate::state::RouterState;
 use crate::stats::RouterStats;
@@ -173,6 +174,34 @@ pub(crate) enum RouterCmd {
         will: Option<Will>,
         state: ConnectionState,
     },
+    /// The broker's `$SYS` statistics.
+    PublishSys(Vec<Message>),
+    // The admin interface (ADR-080). Each answers on its `oneshot`.
+    ListClients {
+        after: Option<String>,
+        limit: usize,
+        reply: oneshot::Sender<ListPage<ClientSummary>>,
+    },
+    ListSessions {
+        after: Option<String>,
+        limit: usize,
+        reply: oneshot::Sender<ListPage<SessionSummary>>,
+    },
+    Kick {
+        client_id: String,
+        reply: oneshot::Sender<bool>,
+    },
+    DeleteSession {
+        client_id: String,
+        reply: oneshot::Sender<bool>,
+    },
+    KickUser {
+        username: String,
+        forget_sessions: bool,
+        reply: oneshot::Sender<usize>,
+    },
+    /// Shutdown: write everything not yet written, then answer.
+    PersistFinish { reply: oneshot::Sender<()> },
 }
 
 /// How a connection talks to the router. Cheap to clone (one per connection).
@@ -343,6 +372,93 @@ impl RouterHandle {
         .await
     }
 
+    /// Publishes the broker's statistics on `$SYS/…` topics (retained).
+    /// The only way anything reaches `$SYS`: clients can't.
+    pub async fn publish_sys(&self, messages: Vec<Message>) -> Result<(), RouterClosed> {
+        self.send(RouterCmd::PublishSys(messages)).await
+    }
+
+    /// Connected clients after `after`, sorted by client id, at most `limit`.
+    pub async fn list_clients(
+        &self,
+        after: Option<String>,
+        limit: usize,
+    ) -> Result<ListPage<ClientSummary>, RouterClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(RouterCmd::ListClients {
+            after,
+            limit,
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| RouterClosed)
+    }
+
+    /// Stored sessions after `after`, sorted by client id, at most `limit`.
+    pub async fn list_sessions(
+        &self,
+        after: Option<String>,
+        limit: usize,
+    ) -> Result<ListPage<SessionSummary>, RouterClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(RouterCmd::ListSessions {
+            after,
+            limit,
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| RouterClosed)
+    }
+
+    /// Disconnects a client (`0x98`); `false` if it isn't connected.
+    pub async fn kick(&self, client_id: String) -> Result<bool, RouterClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(RouterCmd::Kick { client_id, reply }).await?;
+        rx.await.map_err(|_| RouterClosed)
+    }
+
+    /// Ends a session (disconnecting its client); `false` if there is none.
+    pub async fn delete_session(&self, client_id: String) -> Result<bool, RouterClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(RouterCmd::DeleteSession { client_id, reply })
+            .await?;
+        rx.await.map_err(|_| RouterClosed)
+    }
+
+    /// Disconnects every client logged in as this password user (`0x98`).
+    /// With `forget_sessions` their sessions are ended too (a deleted user);
+    /// without it they stay (a changed password). Returns how many sessions
+    /// it touched.
+    pub async fn kick_user(
+        &self,
+        username: String,
+        forget_sessions: bool,
+    ) -> Result<usize, RouterClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(RouterCmd::KickUser {
+            username,
+            forget_sessions,
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| RouterClosed)
+    }
+
+    /// Writes every change not yet on disk and waits until it is (graceful
+    /// shutdown, ADR-084). Does nothing when persistence is off. Afterwards
+    /// the router keeps serving from memory only.
+    pub async fn persist_finish(&self) -> Result<(), RouterClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(RouterCmd::PersistFinish { reply }).await?;
+        rx.await.map_err(|_| RouterClosed)
+    }
+
+    /// Bytes of PUBLISH messages handed to the router and not processed yet.
+    #[must_use]
+    pub fn in_flight_bytes(&self) -> usize {
+        (self.in_flight_max as usize).saturating_sub(self.in_flight.available_permits())
+    }
+
     /// The router's counters (deliveries, drops, wills, queued bytes).
     #[must_use]
     pub fn stats(&self) -> &RouterStats {
@@ -376,12 +492,34 @@ pub fn spawn_router_with_authorizer(
     config: RouterConfig,
     authorizer: Arc<dyn crate::Authorizer>,
 ) -> (RouterHandle, JoinHandle<()>) {
+    spawn_router_with_persistence(config, authorizer, None)
+}
+
+/// Like [`spawn_router_with_authorizer`], with what was loaded from disk and
+/// the writer for the changes (ADR-084). The stored sessions and retained
+/// messages are in place before this returns, so before any client can
+/// connect.
+#[must_use]
+pub fn spawn_router_with_persistence(
+    config: RouterConfig,
+    authorizer: Arc<dyn crate::Authorizer>,
+    persistence: Option<crate::persist::Persistence>,
+) -> (RouterHandle, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(config.command_capacity.max(1));
     let counters = Arc::new(RouterStats::with_session_budget(
         config.outbox_budget_bytes,
         config.session_queue_budget_bytes,
     ));
-    let router_state = RouterState::new(config, Arc::clone(&counters), authorizer);
+    let mut router_state = RouterState::new(config, Arc::clone(&counters), authorizer);
+    if let Some(persistence) = persistence {
+        let report = router_state.enable_persistence(persistence, Instant::now());
+        tracing::info!(
+            retained = report.retained,
+            sessions = report.sessions,
+            dropped = report.dropped,
+            "restored from disk"
+        );
+    }
     let task = tokio::spawn(run(router_state, rx));
     let in_flight_max = u32::try_from(
         config
@@ -422,7 +560,12 @@ async fn run(mut state: RouterState, mut rx: mpsc::Receiver<RouterCmd>) {
             },
             () = next_event => state.tick(Instant::now()),
         }
+        state.update_gauges();
+        state.persist_arm(Instant::now());
     }
+    // Every handle is gone (no graceful `persist_finish` came first, e.g. in
+    // tests): still write what is left.
+    state.persist_finish(Instant::now());
 }
 
 /// Applies one command. Replies use `oneshot::Sender::send`, which never
@@ -468,6 +611,38 @@ fn handle(state: &mut RouterState, cmd: RouterCmd) {
         } => {
             state.disconnect_session(connection, will, saved, Instant::now());
         }
+        RouterCmd::PublishSys(messages) => state.publish_sys(messages),
+        RouterCmd::ListClients {
+            after,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(state.list_clients(after.as_deref(), limit, Instant::now()));
+        }
+        RouterCmd::ListSessions {
+            after,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(state.list_sessions(after.as_deref(), limit));
+        }
+        RouterCmd::Kick { client_id, reply } => {
+            let _ = reply.send(state.kick(&client_id));
+        }
+        RouterCmd::DeleteSession { client_id, reply } => {
+            let _ = reply.send(state.delete_session(&client_id, Instant::now()));
+        }
+        RouterCmd::KickUser {
+            username,
+            forget_sessions,
+            reply,
+        } => {
+            let _ = reply.send(state.kick_user(&username, forget_sessions, Instant::now()));
+        }
+        RouterCmd::PersistFinish { reply } => {
+            state.persist_finish(Instant::now());
+            let _ = reply.send(());
+        }
     }
 }
 
@@ -506,6 +681,71 @@ mod tests {
             Some(Outbound::Deliver(d)) => String::from_utf8(d.message.payload.to_vec()).unwrap(),
             other => panic!("expected a delivery, got {other:?}"),
         }
+    }
+
+    fn password_user(name: &str, client: &str) -> SessionRequest {
+        SessionRequest {
+            clean_start: true,
+            expiry_secs: 3600,
+            principal: crate::Principal {
+                username: Some(name.into()),
+                method: crate::auth::AuthMethod::Password,
+                client_id: client.into(),
+            },
+            peer: None,
+        }
+    }
+
+    /// `kick_user`: a deleted user's clients are disconnected and their
+    /// sessions (offline ones too) are gone, so a user created later with
+    /// the same name starts empty; a changed password only disconnects.
+    #[tokio::test]
+    async fn kick_user_disconnects_and_optionally_forgets_sessions() {
+        let (router, _task) = spawn_router(RouterConfig::default());
+        let online = router
+            .connect_session(
+                "bob-on".into(),
+                ConnectionId::new(),
+                password_user("bob", "bob-on"),
+            )
+            .await
+            .unwrap();
+        let mut online_box = online.outbox;
+        // An offline session of bob's, and someone else's session.
+        let off = ConnectionId::new();
+        router
+            .connect_session("bob-off".into(), off, password_user("bob", "bob-off"))
+            .await
+            .unwrap();
+        router.disconnect(off, None).await.unwrap();
+        let _alice = router
+            .connect_session(
+                "alice".into(),
+                ConnectionId::new(),
+                password_user("alice", "alice"),
+            )
+            .await
+            .unwrap();
+
+        // Password change: disconnected, sessions kept.
+        assert_eq!(router.kick_user("bob".into(), false).await, Ok(2));
+        assert_eq!(
+            online_box.recv().await,
+            Some(Outbound::Disconnect(DisconnectReason::AdministrativeAction))
+        );
+        let sessions = router.list_sessions(None, 10).await.unwrap();
+        assert_eq!(sessions.items.len(), 3);
+
+        // Deleted user: both sessions end, alice's stays.
+        assert_eq!(router.kick_user("bob".into(), true).await, Ok(2));
+        let sessions = router.list_sessions(None, 10).await.unwrap();
+        let ids: Vec<&str> = sessions
+            .items
+            .iter()
+            .map(|s| &*s.client_id as &str)
+            .collect();
+        assert_eq!(ids, ["alice"]);
+        assert_eq!(router.kick_user("nobody".into(), true).await, Ok(0));
     }
 
     #[tokio::test]
@@ -612,6 +852,7 @@ mod tests {
             clean_start: true,
             expiry_secs: 3600,
             principal: crate::Principal::default(),
+            peer: None,
         };
         let _dev = router
             .connect_session("dev".into(), dev, persistent)
@@ -663,6 +904,7 @@ mod tests {
             clean_start: false,
             expiry_secs,
             principal: crate::Principal::default(),
+            peer: None,
         };
         let dev = ConnectionId::new();
         let _first = router

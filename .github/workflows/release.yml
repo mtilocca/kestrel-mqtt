@@ -114,7 +114,7 @@ jobs:
       - name: Build (cargo auditable zigbuild)
         run: |
           KESTREL_GIT_HASH="${GITHUB_SHA::12}" \
-            cargo auditable zigbuild --release --locked -p kestrel-mqtt --target "$TARGET"
+            cargo auditable zigbuild --release --locked -p kestrel-mqtt --features metrics --target "$TARGET"
       - name: Check the binary (static, audit data present)
         run: |
           BIN="target/$TARGET/release/kestrel"

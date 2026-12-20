@@ -36,6 +36,14 @@ pub enum ClientError {
     /// The server broke a protocol rule; the text says which.
     #[error("protocol violation by the server: {0}")]
     Protocol(&'static str),
+    /// A limit in [`crate::ClientOptions`] (or an adapter's buffer) can't
+    /// work; the text says which.
+    #[error("invalid client options: {0}")]
+    InvalidOptions(&'static str),
+    /// Too many bytes are waiting to be written (`max_transmit_buffer`):
+    /// let `poll_transmit` drain them, then retry.
+    #[error("transmit buffer full")]
+    TransmitBufferFull,
     /// As many QoS 1/2 messages are in flight as allowed (our `max_inflight`
     /// or the server's Receive Maximum). Wait for an ack and retry.
     #[error("too many messages in flight")]

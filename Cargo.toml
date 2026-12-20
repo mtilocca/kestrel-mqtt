@@ -3,10 +3,10 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.88"
+rust-version = "1.90"
 repository = "https://github.com/mtilocca/kestrel-mqtt"
 keywords = ["mqtt", "mqtt5", "broker", "embedded", "iot"]
 categories = ["network-programming", "embedded"]
@@ -15,7 +15,7 @@ authors = ["Kestrel contributors"]
 # Shared dependency versions. Crates opt in with `name.workspace = true`.
 [workspace.dependencies]
 # Our own crates, so siblings can depend on them by name.
-kestrel-topic = { path = "crates/kestrel-topic", version = "0.1.0" }
+kestrel-topic = { path = "crates/kestrel-topic", version = "0.2.0" }
 # `default-features = false` drops their `std` feature: the codec and topic
 # crates are `no_std + alloc` (ADR-014). Crates that need std (the broker,
 # tests) turn it back on simply by depending on them with defaults.
@@ -25,24 +25,26 @@ proptest = "1.11.0"
 
 # Async runtime and networking (std only: kestrel-session, kestrel-broker).
 # Features kept minimal (docs/05-libraries.md): every feature is code in the binary.
-kestrel-codec = { path = "crates/kestrel-codec", version = "0.1.0" }
-kestrel-core = { path = "crates/kestrel-core", version = "0.1.0" }
+kestrel-codec = { path = "crates/kestrel-codec", version = "0.2.0" }
+kestrel-core = { path = "crates/kestrel-core", version = "0.2.0" }
 # OS randomness for assigned client ids (C1); 0.3 is already in the tree.
 getrandom = { version = "0.3.4", default-features = false }
-kestrel-session = { path = "crates/kestrel-session", version = "0.1.0" }
+kestrel-session = { path = "crates/kestrel-session", version = "0.2.0" }
 tokio = { version = "1.54.1", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
 tracing = { version = "0.1.44", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false }
-kestrel-broker = { path = "crates/kestrel-broker", version = "0.1.0" }
-kestrel-client = { path = "crates/kestrel-client", version = "0.1.0", default-features = false }
+kestrel-broker = { path = "crates/kestrel-broker", version = "0.2.0" }
+kestrel-client = { path = "crates/kestrel-client", version = "0.2.0", default-features = false }
 # Phase 5: the `kestrel` binary (docs/13-phase-5-plan.md). Binary-only crates:
 # clap for arguments, anyhow for errors in `main`, serde + toml for the config.
 clap = { version = "4.6.10", default-features = false }
 clap_complete = { version = "4.6.12", default-features = false }
 anyhow = { version = "1.0.105", default-features = false }
 serde = { version = "1.0.229", default-features = false }
+# 0.2.0: the $CONTROL admin protocol is JSON (ADR-071).
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
 toml = { version = "1.2.3", default-features = false }
 # Phase 6: security (docs/14-phase-6-plan.md). TLS through rustls with the
 # `ring` crypto provider (ADR-056: no cmake for armv7 builds, only `cc`,
@@ -68,6 +70,10 @@ arc-swap = { version = "1.9.5", default-features = false }
 # the tree through rcgen / x509-parser (>= 0.3.47 for RUSTSEC-2026-0009).
 time = { version = "0.3.47", default-features = false, features = ["std"] }
 # --- end Writer B ---
+# 0.2.0 M6 persistence (ADR-084, ADR-086): an embedded, pure-Rust database and
+# a small serde binary format for its records.
+redb = { version = "5.0.1", default-features = false, features = ["std"] }
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

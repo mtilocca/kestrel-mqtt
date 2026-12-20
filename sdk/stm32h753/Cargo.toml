@@ -1,0 +1,34 @@
+# STM32H753ZI Nucleo-144, on-board Ethernet. Its own workspace and target.
+[workspace]
+
+[package]
+name = "kestrel-stm32h753"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[features]
+insecure-plain = ["kestrel-sdk/insecure-plain"]
+
+[dependencies]
+kestrel-sdk = { path = "../common" }
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-time = { version = "0.5", features = ["defmt", "tick-hz-32_768"] }
+# Change the chip feature for another STM32 with Ethernet (and check the pins).
+embassy-stm32 = { version = "0.6", features = ["stm32h753zi", "time-driver-any", "memory-x", "defmt"] }
+embassy-net = { version = "0.9", features = ["defmt", "tcp", "dhcpv4", "proto-ipv4", "medium-ethernet"] }
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+defmt = "1"
+defmt-rtt = "1"
+panic-probe = { version = "1", features = ["print-defmt"] }
+static_cell = "2"
+# The MQTT client needs a heap; this one needs no `unsafe` set-up.
+emballoc = "0.3"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = 2 # symbols stay in the ELF file, not in flash (probe-rs decodes defmt with them)

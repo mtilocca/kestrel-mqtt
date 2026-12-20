@@ -27,9 +27,12 @@
 
 mod security;
 
-pub use security::{SecuritySettings, parse_rate, render_rate};
+pub use security::{
+    SecuritySettings, acl_document, acl_from_document, acl_from_toml, parse_rate, render_rate,
+};
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
@@ -336,6 +339,33 @@ struct File {
     tls: security::TlsSection,
     auth: security::AuthSection,
     acl: security::AclSection,
+    sys: SysSection,
+    metrics: MetricsSection,
+    persistence: PersistenceSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct PersistenceSection {
+    enabled: V<bool>,
+    path: V<String>,
+    sync: V<String>,
+    flush_interval: V<Dur>,
+    max_bytes: V<Size>,
+    on_corrupt: V<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct SysSection {
+    enabled: V<bool>,
+    interval: V<Dur>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct MetricsSection {
+    bind: V<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -538,6 +568,81 @@ pub struct RuntimeSettings {
     pub worker_threads: usize,
 }
 
+/// How hard the persistence file's commits are pushed to the disk
+/// (`persistence.sync`, ADR-084).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistSync {
+    /// One durable commit per flush interval.
+    Interval,
+    /// One durable commit per change.
+    EveryWrite,
+    /// Not forced (a durable commit once a minute and at shutdown).
+    Never,
+}
+
+impl PersistSync {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Interval => "interval",
+            Self::EveryWrite => "every-write",
+            Self::Never => "never",
+        }
+    }
+}
+
+/// What to do with a persistence file that cannot be read
+/// (`persistence.on_corrupt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistOnCorrupt {
+    /// Move it aside as `kestrel.redb.corrupt-<time>` and start empty.
+    MoveAside,
+    /// Refuse to start.
+    Fail,
+}
+
+impl PersistOnCorrupt {
+    fn name(self) -> &'static str {
+        match self {
+            Self::MoveAside => "move-aside",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+/// `[persistence]` (ADR-084): sessions and retained messages on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistenceSettings {
+    /// Write to disk at all. Default: yes, in a build that has the feature.
+    pub enabled: bool,
+    /// The file; `None` = `<state_dir>/kestrel.redb`.
+    pub path: Option<std::path::PathBuf>,
+    /// Commit durability.
+    pub sync: PersistSync,
+    /// How often changes are flushed.
+    pub flush_interval: Duration,
+    /// The file takes no new changes beyond this size.
+    pub max_bytes: u64,
+    /// Unreadable file policy.
+    pub on_corrupt: PersistOnCorrupt,
+}
+
+impl Default for PersistenceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: cfg!(feature = "persistence"),
+            path: None,
+            sync: PersistSync::Interval,
+            flush_interval: Duration::from_secs(1),
+            max_bytes: 64 * MIB,
+            on_corrupt: PersistOnCorrupt::MoveAside,
+        }
+    }
+}
+
+/// redb's page cache (kestrel-broker's `persistence::CACHE_BYTES`), counted
+/// in the memory summary while persistence is on.
+const PERSISTENCE_CACHE: u64 = 4 * MIB;
+
 /// The validated configuration.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -553,6 +658,10 @@ pub struct Settings {
     pub source: String,
     /// TLS, authentication, ACL, development credentials (Phase 6).
     pub security: SecuritySettings,
+    /// `metrics.bind`: serve Prometheus metrics there (`None` = off).
+    pub metrics_bind: Option<SocketAddr>,
+    /// `[persistence]`.
+    pub persistence: PersistenceSettings,
 }
 
 impl Default for Settings {
@@ -567,6 +676,8 @@ impl Default for Settings {
             memory_target: Some(DEFAULT_MEMORY_TARGET),
             source: "built-in defaults".to_owned(),
             security: SecuritySettings::default(),
+            metrics_bind: None,
+            persistence: PersistenceSettings::default(),
         }
     }
 }
@@ -991,6 +1102,43 @@ fn validate(ctx: &Ctx<'_>, file: &File) -> Result<Settings, ConfigError> {
         1_000_000,
     )?);
 
+    // [sys]
+    let interval = ctx
+        .range(
+            "sys.interval",
+            &file.sys.interval,
+            Dur(kestrel_broker::DEFAULT_SYS_INTERVAL),
+            Dur(Duration::from_secs(1)),
+            Dur(Duration::from_secs(86_400)),
+        )?
+        .0;
+    let sys_enabled = file.sys.enabled.as_ref().is_none_or(|v| *v.get_ref());
+    broker.sys_interval = sys_enabled.then_some(interval);
+
+    // [metrics]: absent = off.
+    let metrics_bind = match &file.metrics.bind {
+        None => None,
+        Some(bind) if cfg!(not(feature = "metrics")) => {
+            return Err(ctx.error(
+                Some(bind.span()),
+                "metrics.bind needs a kestrel built with the `metrics` feature \
+                 (cargo build --features metrics)"
+                    .into(),
+            ));
+        }
+        Some(bind) => Some(bind.get_ref().parse().map_err(|_| {
+            ctx.error(
+                Some(bind.span()),
+                format!(
+                    "metrics.bind = {:?} is not an address like \"127.0.0.1:9883\"",
+                    bind.get_ref()
+                ),
+            )
+        })?),
+    };
+
+    let persistence = validate_persistence(ctx, &file.persistence)?;
+
     // [log]
     let log = LogSettings {
         level: file
@@ -1026,6 +1174,86 @@ fn validate(ctx: &Ctx<'_>, file: &File) -> Result<Settings, ConfigError> {
         memory_target,
         source: ctx.source.to_owned(),
         security,
+        metrics_bind,
+        persistence,
+    })
+}
+
+/// `[persistence]`: ranges and the two enumerations.
+fn validate_persistence(
+    ctx: &Ctx<'_>,
+    section: &PersistenceSection,
+) -> Result<PersistenceSettings, ConfigError> {
+    let defaults = PersistenceSettings::default();
+    let enabled = section
+        .enabled
+        .as_ref()
+        .map_or(defaults.enabled, |v| *v.get_ref());
+    if enabled && cfg!(not(feature = "persistence")) {
+        // Only an explicit `enabled = true` can get here (the default is off).
+        return Err(ctx.error(
+            section.enabled.as_ref().map(Spanned::span),
+            "persistence.enabled needs a kestrel built with the `persistence` feature              (cargo build --features persistence)"
+                .into(),
+        ));
+    }
+    let sync = match section.sync.as_ref().map(|v| (v.get_ref().as_str(), v)) {
+        None | Some(("interval", _)) => PersistSync::Interval,
+        Some(("every-write", _)) => PersistSync::EveryWrite,
+        Some(("never", _)) => PersistSync::Never,
+        Some((other, v)) => {
+            return Err(ctx.error(
+                Some(v.span()),
+                format!(
+                    "persistence.sync = {other:?}: use \"interval\", \"every-write\" or \"never\""
+                ),
+            ));
+        }
+    };
+    let on_corrupt = match section
+        .on_corrupt
+        .as_ref()
+        .map(|v| (v.get_ref().as_str(), v))
+    {
+        None | Some(("move-aside", _)) => PersistOnCorrupt::MoveAside,
+        Some(("fail", _)) => PersistOnCorrupt::Fail,
+        Some((other, v)) => {
+            return Err(ctx.error(
+                Some(v.span()),
+                format!("persistence.on_corrupt = {other:?}: use \"move-aside\" or \"fail\""),
+            ));
+        }
+    };
+    let path = match &section.path {
+        None => None,
+        Some(v) if v.get_ref().trim().is_empty() => {
+            return Err(ctx.error(Some(v.span()), "persistence.path is empty".into()));
+        }
+        Some(v) => Some(std::path::PathBuf::from(v.get_ref())),
+    };
+    Ok(PersistenceSettings {
+        enabled,
+        path,
+        sync,
+        flush_interval: ctx
+            .range(
+                "persistence.flush_interval",
+                &section.flush_interval,
+                Dur(defaults.flush_interval),
+                Dur(Duration::from_millis(100)),
+                Dur(Duration::from_secs(3600)),
+            )?
+            .0,
+        max_bytes: ctx
+            .range(
+                "persistence.max_bytes",
+                &section.max_bytes,
+                Size(defaults.max_bytes),
+                Size(MIB),
+                Size(64 * GIB),
+            )?
+            .0,
+        on_corrupt,
     })
 }
 
@@ -1221,6 +1449,10 @@ impl Settings {
                     .saturating_mul(kestrel_broker::password::HASH_MEMORY_BYTES),
             ),
         ];
+        let mut parts = parts;
+        if self.persistence.enabled {
+            parts.push(("persistence cache (redb)", PERSISTENCE_CACHE));
+        }
         let total = parts.iter().fold(0u64, |t, (_, v)| t.saturating_add(*v));
         MemorySummary { parts, total }
     }
@@ -1385,6 +1617,30 @@ impl Settings {
         line(format!("command_capacity = {}", r.command_capacity));
         line(String::new());
         line(self.security.render_sections());
+        line("[sys]".into());
+        line(format!("enabled = {}", b.sys_interval.is_some()));
+        line(format!(
+            "interval = \"{}\"",
+            Dur(b
+                .sys_interval
+                .unwrap_or(kestrel_broker::DEFAULT_SYS_INTERVAL))
+        ));
+        if let Some(bind) = self.metrics_bind {
+            line(String::new());
+            line("[metrics]".into());
+            line(format!("bind = \"{bind}\""));
+        }
+        let p = &self.persistence;
+        line(String::new());
+        line("[persistence]".into());
+        line(format!("enabled = {}", p.enabled));
+        if let Some(path) = &p.path {
+            line(format!("path = {:?}", path.display().to_string()));
+        }
+        line(format!("sync = \"{}\"", p.sync.name()));
+        line(format!("flush_interval = \"{}\"", Dur(p.flush_interval)));
+        line(format!("max_bytes = \"{}\"", Size(p.max_bytes)));
+        line(format!("on_corrupt = \"{}\"", p.on_corrupt.name()));
         out
     }
 }
@@ -1580,18 +1836,22 @@ mod tests {
         // Defaults (ADR-054): large packets 32 MiB, four 12 MiB budgets,
         // subscriptions 44, in-flight publishes 8, retained 8, 256 pending
         // Wills × 16 KiB, 1000 connections × 40 KiB.
-        // Plus one 19 MiB Argon2 check (ADR-065).
+        // Plus one 19 MiB Argon2 check (ADR-065), plus redb's 4 MiB cache
+        // while persistence is on (ADR-084).
+        let cache = if s.persistence.enabled { 4 * MIB } else { 0 };
         assert_eq!(
             m.total,
-            (32 + 4 * 12 + 44 + 8 + 8 + 19) * MIB + 256 * 16 * KIB + 1000 * 40 * KIB
+            (32 + 4 * 12 + 44 + 8 + 8 + 19) * MIB + 256 * 16 * KIB + 1000 * 40 * KIB + cache
         );
-        assert!(m.total <= 203 * MIB, "{}", human(m.total));
+        assert!(m.total <= 207 * MIB, "{}", human(m.total));
         assert!(m.total < DEFAULT_MEMORY_TARGET, "the defaults don't warn");
     }
 
     /// `dist/kestrel.toml` documents every key with its default: it must
     /// parse as is (all commented out), and with every key uncommented it
     /// must give exactly the defaults.
+    // Without the feature, `enabled = true` (uncommented) is refused on purpose.
+    #[cfg(feature = "persistence")]
     #[test]
     fn example_config_matches_the_defaults() {
         let example = include_str!("../../../dist/kestrel.toml");
@@ -1615,6 +1875,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sys_and_metrics_sections() {
+        let s = parse("").unwrap();
+        assert_eq!(s.broker.sys_interval, Some(Duration::from_secs(10)));
+        assert_eq!(s.metrics_bind, None, "metrics are off unless asked for");
+        let s = parse("[sys]\nenabled = false\n").unwrap();
+        assert_eq!(s.broker.sys_interval, None);
+        assert!(parse(&s.render()).unwrap().broker.sys_interval.is_none());
+        let s = parse("[sys]\ninterval = \"2s\"\n").unwrap();
+        assert_eq!(s.broker.sys_interval, Some(Duration::from_secs(2)));
+        assert!(parse("[sys]\ninterval = \"100ms\"\n").is_err());
+        let with_metrics = parse("[metrics]\nbind = \"127.0.0.1:9883\"\n");
+        if cfg!(feature = "metrics") {
+            let s = with_metrics.unwrap();
+            assert_eq!(s.metrics_bind, Some(([127, 0, 0, 1], 9883).into()));
+            assert_eq!(parse(&s.render()).unwrap().metrics_bind, s.metrics_bind);
+        } else {
+            let err = with_metrics.unwrap_err();
+            assert!(err.message.contains("`metrics` feature"), "{err}");
+        }
+    }
+
+    #[test]
+    fn persistence_section() {
+        let d = parse("").unwrap().persistence;
+        assert_eq!(d.enabled, cfg!(feature = "persistence"));
+        assert_eq!(d.sync, PersistSync::Interval);
+        assert_eq!(d.flush_interval, Duration::from_secs(1));
+        assert_eq!(d.max_bytes, 64 * MIB);
+        assert_eq!(d.on_corrupt, PersistOnCorrupt::MoveAside);
+        assert_eq!(d.path, None);
+
+        let text = "[persistence]\nenabled = false\npath = \"/x/k.redb\"\nsync = \"never\"\n\
+                    flush_interval = \"30s\"\nmax_bytes = \"2MiB\"\non_corrupt = \"fail\"\n";
+        let s = parse(text).unwrap();
+        let p = &s.persistence;
+        assert!(!p.enabled);
+        assert_eq!(p.path.as_deref(), Some(Path::new("/x/k.redb")));
+        assert_eq!(
+            (p.sync, p.on_corrupt),
+            (PersistSync::Never, PersistOnCorrupt::Fail)
+        );
+        assert_eq!(p.flush_interval, Duration::from_secs(30));
+        assert_eq!(p.max_bytes, 2 * MIB);
+        assert_eq!(
+            parse(&s.render()).unwrap().persistence,
+            s.persistence,
+            "render round-trips"
+        );
+
+        // Bad values are refused, with the line.
+        for (bad, line) in [
+            ("[persistence]\nsync = \"sometimes\"\n", 2),
+            ("[persistence]\non_corrupt = \"ignore\"\n", 2),
+            ("[persistence]\nflush_interval = \"10ms\"\n", 2),
+            ("[persistence]\nflush_interval = \"2h\"\n", 2),
+            ("[persistence]\nmax_bytes = \"10KiB\"\n", 2),
+            ("[persistence]\nmax_byts = \"10MiB\"\n", 2),
+            ("[persistence]\npath = \"\"\n", 2),
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert_eq!(err.position.map(|p| p.0), Some(line), "{bad}: {err}");
+        }
+        // The memory summary counts redb's cache only while it is on.
+        let on = Settings::default().memory_summary().total;
+        let off = parse("[persistence]\nenabled = false\n")
+            .unwrap()
+            .memory_summary()
+            .total;
+        assert_eq!(
+            on - off,
+            if cfg!(feature = "persistence") {
+                4 * MIB
+            } else {
+                0
+            }
+        );
     }
 
     #[test]

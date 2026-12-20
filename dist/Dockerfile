@@ -14,6 +14,8 @@
 #   docker cp <container>:/var/lib/kestrel/dev-ca.pem .
 #   docker cp <container>:/var/lib/kestrel/admin-password .
 #   mosquitto_sub -h localhost -p 8883 --cafile dev-ca.pem -u admin -P "$(cat admin-password)" -t '#'
+# The same volume holds kestrel.redb (ADR-084): retained messages, sessions and
+# queued messages survive `docker restart` and image upgrades.
 # Production: mount a config at /etc/kestrel/kestrel.toml with
 # tls.cert_file / tls.key_file and auth.password_file (and your [acl]).
 #
@@ -38,7 +40,7 @@ ENV KESTREL_GIT_HASH=${KESTREL_GIT_HASH}
 # Cache mounts: re-builds reuse downloaded crates and compiled dependencies.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p kestrel-mqtt \
+    cargo build --release --locked -p kestrel-mqtt --features metrics \
     && cp target/release/kestrel /kestrel
 # The state directory, owned by the runtime user, mode 0700: `scratch` has
 # no `mkdir`, so it is prepared here and copied over. A new named volume

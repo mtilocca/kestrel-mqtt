@@ -29,15 +29,24 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[derive(Debug, Clone)]
 pub struct ReadBudget {
     semaphore: Arc<Semaphore>,
+    capacity: usize,
 }
 
 impl ReadBudget {
     /// A budget of `bytes` (capped at tokio's maximum permit count).
     #[must_use]
     pub fn new(bytes: usize) -> Self {
+        let capacity = bytes.min(Semaphore::MAX_PERMITS);
         Self {
-            semaphore: Arc::new(Semaphore::new(bytes.min(Semaphore::MAX_PERMITS))),
+            semaphore: Arc::new(Semaphore::new(capacity)),
+            capacity,
         }
+    }
+
+    /// Bytes reserved now.
+    #[must_use]
+    pub fn used(&self) -> usize {
+        self.capacity.saturating_sub(self.available())
     }
 
     /// Bytes not currently reserved.

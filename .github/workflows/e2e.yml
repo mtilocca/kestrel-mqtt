@@ -5,7 +5,9 @@ name: E2E
 # `kestrel` tools). Unit tests run in ci.yml; this workflow adds:
 #   smoke        CLI, config validation, start/health/stop, kestrel + mosquitto clients
 #   integration  pytest + Paho, MQTT features one by one
-#   e2e          the factory-gateway scenario (sensors, dashboard reboot, QoS 2 commands)
+#   e2e          the factory-gateway scenario (sensors, dashboard reboot, QoS 2 commands,
+#                a broker restart that keeps retained messages and sessions)
+#   crash        crash loop: 20 rounds of kill -9, nothing older than the flush interval lost
 #   interop      scripts/interop.sh, Mosquitto's clients against Kestrel
 # Nightly, the scenario also runs as a 5-minute soak.
 
@@ -46,7 +48,7 @@ jobs:
       # run.sh builds the release binary and creates tests/e2e/.venv itself.
       - name: Smoke, integration and end-to-end tests
         if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
-        run: tests/e2e/run.sh smoke integration e2e
+        run: CRASH_ROUNDS=20 tests/e2e/run.sh smoke integration e2e crash
       - name: Soak (nightly / manual)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |

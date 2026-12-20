@@ -629,3 +629,20 @@ fn resume_drops_a_held_publish_the_server_no_longer_accepts() {
         reason_code: ReasonCode::Success
     }));
 }
+
+#[test]
+fn requests_stop_when_the_transmit_buffer_is_full() {
+    let mut options = ClientOptions::new("c");
+    options.max_transmit_buffer = 1;
+    // Connecting queues CONNECT, which `connected_with` drains.
+    let mut client = connected_with(options, |_| {});
+    // The first packet may overshoot the limit; the next request is refused
+    // until `poll_transmit` has drained the buffer.
+    client.publish(msg("t", QoS::AtMostOnce), 2).unwrap();
+    assert_eq!(
+        client.publish(msg("t", QoS::AtMostOnce), 2),
+        Err(ClientError::TransmitBufferFull)
+    );
+    sent(&mut client);
+    client.publish(msg("t", QoS::AtMostOnce), 3).unwrap();
+}

@@ -18,6 +18,9 @@
 
 use std::path::{Path, PathBuf};
 
+/// The development CA's name; how we recognise certificates it issued.
+const CA_COMMON_NAME: &str = "Kestrel development CA (localhost only)";
+
 /// The development CA certificate (PEM).
 pub const CA_CERT: &str = "dev-ca.pem";
 /// The development CA private key (PEM).
@@ -153,6 +156,7 @@ pub fn existing(dir: &Path) -> Option<DevCredentials> {
 pub fn ensure(dir: &Path) -> Result<DevCredentials, String> {
     create_dir(dir)?;
     let paths = DevPaths::in_dir(dir);
+    check_modes(&paths)?;
     let mut created = Vec::new();
 
     // The CA: both files or neither.
@@ -170,7 +174,27 @@ pub fn ensure(dir: &Path) -> Result<DevCredentials, String> {
 
     // The server certificate, signed by the CA.
     match (paths.server_cert.exists(), paths.server_key.exists()) {
-        (true, true) => {}
+        (true, true) => {
+            // A certificate from before 0.2.0 has no key identifiers, which
+            // strict verifiers (Python 3.13) refuse. Ours, and only ours, is
+            // replaced; the CA and the password stay.
+            if needs_key_identifiers(&paths.server_cert) {
+                tracing::info!(
+                    certificate = %paths.server_cert.display(),
+                    "replacing the development server certificate: it has no Authority Key \
+                     Identifier, which strict TLS clients (Python 3.13) require. The \
+                     development CA and the admin password are unchanged"
+                );
+                let (cert_pem, key_pem) = new_server_cert(&ca)?;
+                // Key first: if we stop in between, the old certificate no
+                // longer fits the key and is replaced again at the next start.
+                files::replace(&paths.server_key, key_pem.as_bytes())
+                    .map_err(|e| format!("can't replace {}: {e}", paths.server_key.display()))?;
+                files::replace(&paths.server_cert, cert_pem.as_bytes())
+                    .map_err(|e| format!("can't replace {}: {e}", paths.server_cert.display()))?;
+                created.extend([SERVER_KEY, SERVER_CERT]);
+            }
+        }
         (false, false) => {
             let (cert_pem, key_pem) = new_server_cert(&ca)?;
             write_new(&paths.server_key, key_pem.as_bytes(), 0o600)?;
@@ -204,6 +228,33 @@ pub fn ensure(dir: &Path) -> Result<DevCredentials, String> {
     Ok(DevCredentials { paths, created })
 }
 
+/// Is this one of *our* development server certificates (issued by the
+/// development CA) that lacks the Authority Key Identifier? A certificate
+/// someone else put there, or one we can't read, is left alone.
+fn needs_key_identifiers(path: &Path) -> bool {
+    use x509_parser::extensions::ParsedExtension;
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(&bytes) else {
+        return false;
+    };
+    let Ok(cert) = pem.parse_x509() else {
+        return false;
+    };
+    let ours = cert
+        .issuer()
+        .iter_common_name()
+        .any(|cn| cn.as_str().is_ok_and(|cn| cn == CA_COMMON_NAME));
+    let has_aki = cert.iter_extensions().any(|e| {
+        matches!(
+            e.parsed_extension(),
+            ParsedExtension::AuthorityKeyIdentifier(_)
+        )
+    });
+    ours && !has_aki
+}
+
 fn half_pair(a: &Path, b: &Path) -> String {
     format!(
         "development credentials are incomplete: only one of {} and {} exists; \
@@ -234,6 +285,56 @@ fn create_dir(dir: &Path) -> Result<(), String> {
     if !meta.is_dir() {
         return Err(format!("{} is not a directory", dir.display()));
     }
+    Ok(())
+}
+
+/// Re-checks an existing state directory and its secrets (docs/14 §7b):
+/// files we reuse may have been loosened since we created them.
+///
+/// * A directory others may **write** to lets them swap the password file:
+///   refused. One others may only list is a WARN (the files are 0600).
+/// * A secret others may read or the group may change: refused. Group read
+///   stays allowed (`root:kestrel 0640`, as for the server key).
+#[cfg(unix)]
+fn check_modes(paths: &DevPaths) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
+    };
+    let loose = |path: &Path, mode: u32, fix: &str| {
+        format!(
+            "{} is mode {mode:04o}: others could tamper with or read the development \
+             credentials. Fix it with `chmod {fix} {}`",
+            path.display(),
+            path.display()
+        )
+    };
+    if let Some(mode) = mode(&paths.dir) {
+        if mode & 0o022 != 0 {
+            return Err(loose(&paths.dir, mode, "700"));
+        }
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                state_dir = %paths.dir.display(),
+                "the state directory is accessible to other users (mode {mode:04o}); \
+                 `chmod 700` it"
+            );
+        }
+    }
+    for secret in [&paths.ca_key, &paths.password_file, &paths.admin_password] {
+        if let Some(mode) = mode(secret)
+            && mode & 0o027 != 0
+        {
+            return Err(loose(secret, mode, "600"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_modes(_paths: &DevPaths) -> Result<(), String> {
     Ok(())
 }
 
@@ -280,6 +381,7 @@ fn random_password() -> Result<secrecy::SecretString, String> {
     Ok(secrecy::SecretString::from(password))
 }
 
+use kestrel_broker::files;
 use secrecy::ExposeSecret as _;
 
 struct DevCa {
@@ -296,10 +398,9 @@ fn ca_params() -> Result<rcgen::CertificateParams, String> {
     };
     let mut params =
         rcgen::CertificateParams::new(Vec::<String>::new()).map_err(|e| e.to_string())?;
-    params.distinguished_name.push(
-        DnType::CommonName,
-        "Kestrel development CA (localhost only)",
-    );
+    params
+        .distinguished_name
+        .push(DnType::CommonName, CA_COMMON_NAME);
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params.name_constraints = Some(NameConstraints {
@@ -351,7 +452,15 @@ fn load_ca(paths: &DevPaths) -> Result<DevCa, String> {
 /// A server certificate for `localhost`, `127.0.0.1` and `::1`, valid one
 /// year. Returns (certificate PEM, key PEM).
 fn new_server_cert(ca: &DevCa) -> Result<(String, String), String> {
-    use rcgen::{DnType, ExtendedKeyUsagePurpose, KeyUsagePurpose};
+    sign_server_cert(ca, &server_params()?)
+}
+
+/// The server certificate's fields. Strict verifiers (Python 3.13, OpenSSL
+/// with `X509_STRICT`) want the Authority Key Identifier (the CA's key id) and
+/// a Subject Key Identifier; rcgen writes the latter for an explicit non-CA
+/// and the CA's own already has one.
+fn server_params() -> Result<rcgen::CertificateParams, String> {
+    use rcgen::{DnType, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose};
     let mut params = rcgen::CertificateParams::new(vec![
         "localhost".to_owned(),
         "127.0.0.1".to_owned(),
@@ -363,9 +472,19 @@ fn new_server_cert(ca: &DevCa) -> Result<(String, String), String> {
         .push(DnType::CommonName, "localhost (Kestrel development)");
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.use_authority_key_identifier_extension = true;
     let now = time::OffsetDateTime::now_utc();
     params.not_before = now - time::Duration::days(1);
     params.not_after = now + time::Duration::days(365);
+    Ok(params)
+}
+
+/// Signs `params` with a fresh key. Returns (certificate PEM, key PEM).
+fn sign_server_cert(
+    ca: &DevCa,
+    params: &rcgen::CertificateParams,
+) -> Result<(String, String), String> {
     let key = rcgen::KeyPair::generate().map_err(|e| format!("key generation: {e}"))?;
     let issuer = rcgen::Issuer::new(ca.params.clone(), &ca.key);
     let cert = params
@@ -377,6 +496,120 @@ fn new_server_cert(ca: &DevCa) -> Result<(String, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (has AKI, has SKI, issuer's SKI) of the certificate in `path`.
+    fn key_ids(path: &Path) -> (bool, bool, Option<Vec<u8>>) {
+        use x509_parser::extensions::ParsedExtension;
+        let bytes = std::fs::read(path).unwrap();
+        let (_, pem) = x509_parser::pem::parse_x509_pem(&bytes).unwrap();
+        let cert = pem.parse_x509().unwrap();
+        let mut aki = None;
+        let mut ski = None;
+        for ext in cert.iter_extensions() {
+            match ext.parsed_extension() {
+                ParsedExtension::AuthorityKeyIdentifier(a) => {
+                    aki = Some(a.key_identifier.as_ref().map(|k| k.0.to_vec()));
+                }
+                ParsedExtension::SubjectKeyIdentifier(s) => ski = Some(s.0.to_vec()),
+                _ => {}
+            }
+        }
+        (aki.is_some(), ski.is_some(), aki.flatten().or(ski))
+    }
+
+    #[test]
+    fn the_server_certificate_has_key_identifiers_matching_the_ca() {
+        let dir = std::env::temp_dir().join(format!("kestrel-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let creds = ensure(&dir).unwrap();
+        let (aki, ski, issuer_id) = key_ids(&creds.paths.server_cert);
+        assert!(aki && ski, "server certificate: AKI and SKI");
+        let (_, ca_ski, ca_id) = key_ids(&creds.paths.ca_cert);
+        assert!(ca_ski, "CA: SKI");
+        assert_eq!(issuer_id, ca_id, "the AKI is the CA's key id");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_server_certificate_is_replaced_and_a_new_one_left_alone() {
+        let dir = std::env::temp_dir().join(format!("kestrel-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = ensure(&dir).unwrap().paths;
+        let read = |p: &Path| std::fs::read(p).unwrap();
+
+        // A current certificate: nothing is touched.
+        let (cert, key) = (read(&paths.server_cert), read(&paths.server_key));
+        assert_eq!(ensure(&dir).unwrap().created, Vec::<&str>::new());
+        assert_eq!(
+            (read(&paths.server_cert), read(&paths.server_key)),
+            (cert, key)
+        );
+
+        // One as 0.1.0 made it: signed by our CA, no identifiers.
+        let ca = load_ca(&paths).unwrap();
+        let mut old = server_params().unwrap();
+        old.use_authority_key_identifier_extension = false;
+        old.is_ca = rcgen::IsCa::NoCa;
+        let (old_cert, old_key) = sign_server_cert(&ca, &old).unwrap();
+        std::fs::write(&paths.server_cert, &old_cert).unwrap();
+        std::fs::write(&paths.server_key, &old_key).unwrap();
+        assert!(!key_ids(&paths.server_cert).0);
+        let (ca_cert, passwd, secret) = (
+            read(&paths.ca_cert),
+            read(&paths.password_file),
+            read(&paths.admin_password),
+        );
+        let again = ensure(&dir).unwrap();
+        assert_eq!(again.created, [SERVER_KEY, SERVER_CERT]);
+        assert!(key_ids(&paths.server_cert).0, "now has the AKI");
+        assert_ne!(read(&paths.server_cert), old_cert.into_bytes());
+        // The CA and the password are untouched.
+        assert_eq!(read(&paths.ca_cert), ca_cert);
+        assert_eq!(read(&paths.password_file), passwd);
+        assert_eq!(read(&paths.admin_password), secret);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&paths.server_key), 0o600);
+            assert_eq!(mode(&paths.server_cert), 0o644);
+        }
+
+        // Someone else's certificate under our name (other issuer, no AKI)
+        // is not ours to replace.
+        let mut foreign = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        foreign
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "someone else");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let pem = foreign.self_signed(&key).unwrap().pem();
+        std::fs::write(&paths.server_cert, &pem).unwrap();
+        assert_eq!(ensure(&dir).unwrap().created, Vec::<&str>::new());
+        assert_eq!(read(&paths.server_cert), pem.into_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_loosened_state_dir_or_secret_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kestrel-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure(&dir).unwrap();
+        let chmod = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let paths = DevPaths::in_dir(&dir);
+        chmod(&paths.password_file, 0o640); // group read is allowed
+        chmod(&dir, 0o755); // listable: a warning only
+        assert!(ensure(&dir).is_ok());
+        chmod(&paths.password_file, 0o644);
+        assert!(ensure(&dir).unwrap_err().contains("chmod 600"));
+        chmod(&paths.password_file, 0o600);
+        chmod(&dir, 0o770);
+        assert!(ensure(&dir).unwrap_err().contains("chmod 700"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn explicit_state_dir_wins() {

@@ -1795,6 +1795,551 @@ mark as *Superseded* instead.
   the whole pipeline first. What only GitHub can prove: OIDC signing,
   attestations, the GHCR push and crates.io Trusted Publishing.
 
+### ADR-071 — 0.2.0: admin over `$CONTROL`, `$SYS`/Prometheus, WebSockets, bridge (answers Q2, Q5, Q10, Q17)
+- **Context:** Phase 7 and the embedded SDK; decided with the user
+  (2026-12-01 and 2026-12-12), plan in
+  [16-release-0.2.0-plan.md](16-release-0.2.0-plan.md).
+- **Decision:**
+  - **Q2 admin:** MQTT 5 request/response on `$CONTROL/kestrel/v1/<command>`
+    with JSON payloads (types in `kestrel_broker::control`). Authorised by
+    the ACL like any publish (`admin` role; finer grants per command group
+    are possible). The broker handles these messages itself: never routed,
+    retained, queued or logged with their payload. The Response Topic must be
+    `…/reply/<own client id>` and the reply goes to that connection only, so
+    a request can't be used to push data to someone else. Lists are paged
+    (at most 500 items). Changes are audited in the log.
+  - **What admin can change:** the password file (atomic writes, as `kestrel
+    admin passwd` does) and, only when `acl.file` names a separate ACL file,
+    the ACL. An ACL inline in the main config is read-only over `$CONTROL`:
+    the broker never rewrites the operator's configuration.
+  - **`$SYS/kestrel/…`:** retained, refreshed every `sys.interval` (10 s),
+    readable only by `admin` or an explicit rule. One `Stats` type feeds
+    `$SYS`, the `stats` command and Prometheus.
+  - **Prometheus:** Cargo feature `metrics`; off unless `[metrics]` is
+    configured; loopback by default.
+  - **Q5 WebSockets:** `[listener.websocket]`, `wss` by default, subprotocol
+    `mqtt`, the same authentication, ACLs and limits as TCP.
+  - **Q10 bridge:** `[[bridge]]`, Kestrel as an MQTT 5 client of the upstream
+    broker (reusing `kestrel-client`), TLS, topic mappings per direction,
+    store-and-forward within a byte budget, loop prevention.
+  - **Q17 SDK targets:** ESP32-S3; STM32H753ZI (Nucleo), STM32U (Nucleo) and
+    STM32F chips.
+
+### ADR-072 — Embedded SDK: adapter in `kestrel-client`, TLS with embedded-tls
+- **Context:** M5 (ADR-046, ADR-071): one client for STM32 and ESP32 boards
+  whose network stacks, HALs and embassy versions differ.
+- **Decision:**
+  - **Adapter:** feature `embedded` of `kestrel-client` (`no_std`):
+    `embedded::run` drives the core over two `embedded-io-async` halves with
+    `embassy-time` timers; the application is a `Handler` trait (events,
+    "I want to act", act). One read future lives until it completes, because
+    a TLS read is not cancel-safe. Reconnecting is the caller's loop (with
+    `Backoff`); the same `Client` resumes the session.
+  - **Core bounds** (Phase 5 minor 4): `publish` / `subscribe` return
+    `TransmitBufferFull`; zero limits are refused (`InvalidOptions`).
+  - **TLS:** `embedded-tls` (TLS 1.3) with its pure-Rust verifier, in
+    `sdk/common`, not in the published crate. Only server certificates signed
+    directly by the pinned CA are accepted (the verifier does not check an
+    intermediate's CA constraint). Expiry and revocation are not checked (no
+    clock). No CA configured = no connection; plain TCP is a Cargo feature
+    named `insecure-plain`.
+  - **Boards:** examples in `sdk/`, each its own workspace, outside the root
+    `cargo` and `cargo deny` runs; built by `.github/workflows/sdk.yml`.
+    STM32U: NUCLEO-U575ZI-Q (ST's ST67 reference board), with the third-party
+    `st67w611` driver in its T02 (embassy-net) mode, pinned git revisions and
+    nightly. STM32F: build target only.
+- **Consequences:** the broker's own dependency tree is unchanged by the
+  examples. The U575 example depends on unreleased code and may need
+  attention when embassy releases the new network stack.
+
+### ADR-080 — `$CONTROL` in the broker: where it is handled and what is refused
+- **Context:** ADR-071 and `kestrel_broker::control` fix the wire contract.
+  Left open: where the commands run, and what happens to every other way a
+  `$CONTROL` topic can arrive.
+- **Decision:**
+  - The **connection** recognises `$CONTROL` after topic-alias resolution and
+    never hands it to the router. `kestrel_session::ControlHandler` is the
+    seam (like `Authenticator`); `kestrel_broker::admin` implements the
+    commands; what needs the config file (users, ACL, reload) is behind
+    `AdminBackend`, implemented by `kestrel broker`. The router drops
+    `$CONTROL` / `$SYS` publishes and Wills too (second lock).
+  - **Who:** ACL `write` on the command topic, else `0x87`. In addition,
+    anonymous clients are always refused, and a password user deleted from
+    the file is refused even while still connected.
+  - **Refusals** (in PUBACK / PUBREC; QoS 0 dropped; nothing runs): `0x87`
+    as above; `0x90` Topic Name Invalid (not `0x91`) for a `$CONTROL` topic outside
+    `$CONTROL/kestrel/v1/`, a bare `$CONTROL`, or any `$SYS` topic;
+    `0x83` when the Response Topic isn't exactly the requester's
+    `reply_topic`.
+  - **Odd spellings:** the RETAIN flag is ignored (the command runs, nothing
+    is stored); topic aliases work as for any topic; QoS 2 runs once, on the
+    first PUBLISH; a shared subscription to `$CONTROL` never receives
+    anything; a Will on `$CONTROL` or `$SYS` is refused with CONNACK `0x87`.
+  - **Reply:** acknowledged first, then run, then one QoS 0 PUBLISH written
+    straight to the requesting connection with its Correlation Data. It does
+    not go through the router, so it needs no subscription and nobody else
+    can get it. A connection runs one command at a time.
+  - **Size:** a list page that exceeds the client's Maximum Packet Size (or
+    `limits.max_packet_size`) is halved until it fits, with `next` set; a
+    reply that can't be split becomes a small `internal` error.
+  - **Lists** are sorted by client id / user name, `after` is exclusive,
+    limit 0 is `bad_request`, above `MAX_PAGE` it is capped.
+  - **Kick / delete:** DISCONNECT `0x98`. A kick keeps the session and the
+    Will follows the usual rules (a client leaves the list once its
+    connection has closed, up to 1 s later). `sessions/delete` ends the
+    session, so its Will is published even if delayed.
+  - **Safety:** you can't delete the user you are logged in as (so the last
+    admin stays), and `acl/set` refuses an ACL that removes your own right to
+    call it. New passwords are 1 to 1024 bytes, hashed with the default
+    parameters under `auth.max_concurrent_hashes`.
+  - **Audit:** one INFO line "admin change" per changing command (principal,
+    command, target, error code). Payloads are never logged; JSON errors
+    report only line and column, as serde's message can quote the input.
+- **Consequences:** ~~a deleted or re-passworded user's existing connections
+  stay until kicked~~ (fixed in ADR-083). Changing the development `admin` password leaves
+  `<state_dir>/admin-password` stale (WARN). With the systemd unit,
+  `/etc/kestrel` is read-only: files edited over `$CONTROL` must live under
+  `/var/lib/kestrel`, else the answer is `read_only`.
+
+### ADR-081 — `$SYS`, statistics and Prometheus
+- **Decision:**
+  - **One snapshot** (`Stats`) from atomic counters: packets and bytes are
+    counted in the codec, sizes are copied out by the router after each
+    command. `memory_rss_bytes` is `VmRSS` from `/proc/self/status` (0
+    elsewhere: anything else needs `unsafe` or a crate).
+  - **`$SYS`:** 17 retained QoS 0 messages at start and every `sys.interval`.
+    The router keeps them apart from the retained store, so they neither use
+    nor are refused by `[retained]` limits and aren't in `retained_count`.
+    Reading follows the ACL (`+` / `#` never match `$`-topics). No rule lets a
+    client publish to `$SYS`, admins included.
+  - **Definitions:** `clients_refused_total` = closed before a successful
+    CONNACK (limits, rate, TLS handshake, login, protocol; a
+    `kestrel health` probe without credentials counts, but it is not an
+    `auth_failures_total`, ADR-083);
+    `messages_denied_total` = publishes, deliveries and Wills refused;
+    `messages_dropped_total` = queue / budget drops, write discards, expiry.
+  - **Metrics:** Cargo feature `metrics`, **not** in default builds;
+    `metrics.bind` absent = off, and set without the feature is a config
+    error. Hand-written `GET /metrics`: 4 requests at once, 4 KiB, 5 s. No
+    authentication; a non-loopback bind is a WARN. Names are `kestrel_` +
+    topic with `_`, plus `kestrel_build_info{version}`.
+- **Consequences:** release artifacts need `--features metrics` if they
+  should offer the endpoint (not changed here).
+
+### ADR-082 — `acl.file`, one reload path, Phase 6 minors
+- **Decision:**
+  - **`acl.file`** holds the `[acl]` keys without the prefix
+    (`anonymous_roles`, `[[role]]`, `[[user]]`). It excludes inline ACL keys
+    and must exist. `acl/set` turns the JSON into that file text, parses it
+    with the same code as a load, then writes atomically and swaps. The
+    development `admin` grant is added on top, as for an inline ACL.
+  - **Reload:** SIGHUP and `reload` are one function behind one lock, shared
+    with user and ACL changes.
+  - **`[auth]` on reload** (docs/14 §7b): still needs a restart, but the
+    reload now warns which changed keys were not applied.
+  - **State directory** re-checked at every start and reload with development
+    credentials: group/other-writable is refused, readable is a WARN;
+    `dev-ca-key.pem`, `passwd`, `admin-password` may not be readable by
+    others or group-writable.
+  - **Dummy hash** uses the parameters most users' hashes have, renewed on
+    reload; `admin passwd` refuses parameters the broker wouldn't load. A file
+    mixing parameters still differs in timing for the minority.
+  - Still open: shared name space for certificate and password users; all
+    anonymous clients share one session owner.
+
+
+### ADR-083 — Admin API security review: fixes and decisions
+- **Context:** an independent review of the 0.2.0 admin API (ADR-080..082).
+- **Decision:**
+  - **Sessions after `users/delete` / `users/set-password` (F1).**
+    `RouterHandle::kick_user(name, forget_sessions)` disconnects every live
+    connection of that *password* user with DISCONNECT `0x98` after the file
+    was written. On delete the user's **sessions are deleted too**, offline
+    ones included (as `sessions/delete`: subscriptions and queue forgotten,
+    delayed Wills published), so a user created later with the same name
+    starts empty; we chose deleting over tagging sessions with a user
+    generation because it needs no new state. On set-password the stored
+    sessions stay (same person, new secret). Certificate users with the same
+    name are untouched. `Admin::check` still refuses a deleted user (second
+    lock). Not covered: a user removed by editing the file and reloading
+    (SIGHUP) keeps connections until they end, and a login that passed
+    authentication just before a delete could still reach the router; the
+    next delete or restart ends it.
+  - **Temporary file (F2, F4).** `files::replace` names the temp file with
+    the process id and a counter, removes a leftover of that name once and
+    retries, and resolves symlinks first, so the link stays and the real
+    file is replaced.
+  - **Owner (F3).** `fchown` is called only if the new file's owner differs
+    from the original's, and a refusal (`EPERM`, a seccomp filter) is logged
+    once at WARN and not fatal; the mode is still kept. Same function for the
+    development certificate.
+  - **Usernames (F5).** Unicode format characters (U+00AD, U+200B..U+200F,
+    U+202A..U+202E, U+2060..U+2064, U+2066..U+2069, U+FEFF) are refused with
+    the other control characters, by every way of making a user.
+  - **Counters (F8).** A CONNECT with no username and no password refused
+    because anonymous access is off does **not** count in
+    `auth_failures_total` (health checks send these); it still counts in
+    `clients_refused_total` (a refused connection, by its definition in
+    ADR-081). Wrong passwords, unknown users and throttled logins count as
+    before. Alert on `auth_failures_total`.
+  - **Reason code (F9).** A `$CONTROL` topic outside `kestrel/v1/` (and a
+    bare `$CONTROL`) gets `0x90 Topic Name Invalid`, as the code always did.
+  - **Documentation (F6, F7).** Use `kestrel admin users` while the broker
+    runs (no lock is shared with the offline `admin passwd`); write access to
+    `acl/set` or `users/set-password` equals full admin.
+- **Consequences:** an admin changing their own password is disconnected
+  after the reply. Under the shipped systemd unit `/etc/kestrel` is read-only
+  (`ReadOnlyPaths`), so admin writes there fail (`read_only`) whatever the
+  system call filter says; keep the files under `/var/lib/kestrel` or add
+  `ReadWritePaths=` for them.
+
+
+### ADR-084 — Persistence across restarts with redb (answers Q6)
+- **Context:** the first testers will restart the broker. Until now every
+  retained message, session, queued QoS 1/2 message and pending Will was lost
+  (ADR-005: in memory first). Decided with the user on 2026-12-20: **redb**,
+  **on by default**, batched flush. Pulled forward from Phase 9 into 0.2.0.
+- **Decision:**
+  - **Storage:** one [redb](https://crates.io/crates/redb) file,
+    `<state_dir>/kestrel.redb` (`persistence.path`), mode 0600, in a state
+    directory that is 0700. Cargo feature `persistence`, on in the `kestrel`
+    binary (embedded builds can drop it). Tables carry a format version; a
+    file written by a newer format version is refused, not guessed at.
+  - **What is stored:** retained messages; persistent sessions (expiry > 0):
+    owner, subscriptions and options, queued outgoing QoS 1/2 messages with
+    their packet-id state, inbound QoS 2 state, session expiry as a
+    wall-clock deadline; pending delayed Wills. **Never stored:** QoS 0
+    messages, sessions with expiry 0, statistics, login throttling,
+    connections.
+  - **The router never touches the disk.** The router actor stays the single
+    owner of the in-memory state (`MemorySessionStore`, retained store). It
+    records which entities changed (a dirty set keyed by topic or client id,
+    so a topic retained 100 times a second is written once per flush) and at
+    each flush tick hands owned copies to a dedicated persistence thread,
+    which writes them in **one redb transaction**. Memory use is bounded: the
+    dirty set cannot exceed the existing budgets, there is no unbounded
+    queue.
+  - **Durability knob:** `persistence.sync = "interval"` (default; commit
+    every `flush_interval`, 1 s: a crash or power cut can lose at most the
+    last interval), `"every-write"` (a commit per change; safest, most
+    flash wear) or `"never"` (the OS decides; fastest). SIGTERM always
+    flushes a final batch before exiting.
+  - **Startup:** load the file *before* any listener opens; apply the time
+    that passed while the broker was down to session expiry and Will delays;
+    refuse to load more than the memory budgets allow (drop the oldest,
+    log it, count it). Compact when the file is much larger than the live
+    data.
+  - **Failure rules:** a disk error or a full disk never stops the broker:
+    it keeps serving from memory, logs one ERROR, and counts it in
+    `$SYS/kestrel/persistence/errors_total`. `persistence.max_bytes`
+    (default 64 MiB) caps the file; beyond it, new changes are not stored
+    (counted). A file that cannot be read is moved aside as
+    `kestrel.redb.corrupt-<time>`, the broker starts empty and logs an
+    ERROR (`persistence.on_corrupt = "fail"` makes it refuse to start
+    instead).
+  - **redb's own cache** is capped small (a few MiB) and included in the
+    startup memory summary.
+  - **Privacy:** the file holds message payloads. The state directory
+    permissions protect it; disk encryption is the operator's job (said in
+    the security guide).
+- **Alternatives:** an own append-only log (smaller, gentler on flash, but
+  our own crash-recovery code to get wrong), fjall (LSM, heavier). The user
+  chose redb for its maturity.
+- **Consequences:** the binary grows (measure and report: if redb adds more
+  than 400 KB, tell the user before merging). More write amplification than a
+  log on SD cards; `sync = "never"` and a longer `flush_interval` are the
+  answer for those. Acceptance: 100 consecutive `kill -9` runs with no
+  corruption and no lost QoS 1/2 messages older than one flush interval; a
+  graceful restart loses nothing.
+
+### ADR-085 — WebSockets and bridge: the details (completes ADR-071)
+- **Decision:**
+  - **WebSockets** (`[listener.websocket]`): subprotocol `mqtt`, binary
+    frames only (text frames close the connection), one MQTT packet may span
+    frames, message size capped by `max_packet_size`. `wss` (TLS, the same
+    certificate and settings as the TLS listener) by default; plain `ws`
+    only with `allow_insecure_plain = true`, like the plain TCP listener.
+    **Origin check:** a request with an `Origin` header (a browser) is
+    refused with 403 unless `allowed_origins` lists it; non-browser clients
+    send no Origin and are unaffected. The same authentication, ACLs, per-IP
+    limits, packet limits and budgets as TCP. The handshake counts inside
+    the connect timeout. Cargo feature `websocket`, on in the `kestrel`
+    binary; the dependency footprint is reported (target: at most +150 KB).
+  - **Bridge** (`[[bridge]]`): Kestrel as an MQTT 5 client of an upstream
+    broker (TLS required unless `allow_insecure_plain`), using
+    `kestrel-client`. The local side is an **in-process connection with its
+    own principal** `bridge:<name>`: it passes through the same session and
+    router code as any client, so **the ACL decides** what a bridge may
+    publish and read, and a bridge has no rights until a role is granted
+    (deny by default). Directions `out`, `in` or `both` per mapping;
+    `local_prefix`/`remote_prefix` rewrite; QoS capped at the mapping's QoS.
+  - **Loop prevention:** every bridged message carries the user property
+    `kestrel-origin` with a random node id (created once, kept in the state
+    directory). A message that already carries our own node id is dropped.
+    Two Kestrels bridged to each other in both directions therefore don't
+    echo.
+  - **Offline buffering:** outbound messages wait in a queue bounded by
+    `buffer_bytes` (default 4 MiB, counted in the memory budget); when full,
+    the oldest are dropped and counted. The queue is memory only (not
+    persisted). Reconnect with exponential backoff and jitter (1 s to 60 s).
+    State in `$SYS/kestrel/bridge/<name>/{state,queued_bytes,dropped_total,
+    sent_total,received_total}`.
+  - **Credentials** come from a file (`password_file`) or a client
+    certificate, never inline in the main config.
+- **Consequences:** the bridge needs one new seam: an authenticated
+  in-process connection (the same session task over an in-memory stream,
+  principal given by the broker, not by CONNECT). The WebSocket work makes
+  the session transport generic over the stream type; the bridge reuses it.
+
+### ADR-086 — Persistence: how it is built (completes ADR-084)
+- **Decision:**
+  - **Crates.** [`redb`](https://crates.io/crates/redb) 5 (pure safe-API Rust,
+    one dependency: `libc`) and [`postcard`](https://crates.io/crates/postcard)
+    1.x for the records (a compact serde binary format; with
+    `default-features = false` it pulls only `cobs` and `serde`, both already
+    in the tree or tiny). Alternatives for the records: `bincode` (no longer
+    maintained), `ciborium`/`serde_json` (bigger, slower, text or
+    self-describing overhead we don't need). Both pass `cargo deny`
+    (licenses MIT/Apache-2.0). Cargo feature `persistence` in `kestrel-broker`
+    (the redb code, `persistence.rs`) and `kestrel-mqtt` (default on).
+    `kestrel-core` has no disk code and no new feature: it only has the data
+    types and one trait (`persist.rs`), so the library crates build and test
+    without the feature, and the `no_std` crates are untouched.
+  - **Cost: +566 KiB** in the stripped release binary (aarch64 macOS, opt-level
+    `s`, fat LTO: 3,225,248 → 3,805,376 bytes). That is more than the 400 KB
+    ADR-084 asked to report (redb, postcard, the record
+    conversions and the router's persistence code together; the split was not
+    measured). Embedded builds that never
+    restart can drop the feature (`--no-default-features`).
+  - **Seam.** The router keeps its `MemorySessionStore` and retained store.
+    `MemorySessionStore::tracking()` records which client ids were handed out
+    with `get_mut`/`insert`/`remove` since the last flush (over-marking is
+    harmless: a flush checks what the session is *now*), and which ids the
+    file already has, so a session that stops being persistent is deleted
+    from the file. Retained topics are marked in `publish`. A delayed Will is
+    part of its session's record (a Will with a delay always has a session:
+    its delay is capped by the session expiry), so marking the session marks
+    the Will.
+  - **Flush.** `persist_arm` (after every command) plans a flush
+    `flush_interval` after the first change; `tick` then builds a `Batch` of
+    owned copies (messages are `Arc`s, so a copy is a pointer) and hands it
+    to the writer thread with `submit`, **never waiting**. If the thread is
+    still writing the previous batch (`ready()` is false) the router keeps
+    collecting: the dirty sets merge, memory stays bounded by the budgets,
+    and it tries again after 20 ms at the earliest. `sync = "every-write"` is
+    `flush_interval = 0` (a flush after every command; changes arriving while
+    a commit runs coalesce into the next one).
+  - **Writer thread.** Serialises on its own thread, merges into a `pending`
+    map (a newer change to a key replaces an older one), and writes it all in
+    one redb transaction. A failed write keeps `pending` for the next try
+    (one ERROR, then silence until it works again; `errors_total` counts
+    every failure). At `max_bytes` (the file's length) puts are dropped and
+    counted, deletes still go through. `sync = "never"` uses redb's
+    non-durable commits, but redb keeps those only in memory until a durable
+    one follows, so a durable commit is forced at least once a minute (a
+    deviation from "the OS decides": memory must stay bounded); `interval`
+    and `every-write` commit durably every time.
+  - **File.** `meta` (`format`, `saved_at`), `retained` (topic → record),
+    `sessions` (client id → record), records in postcard. `format` is 1; a
+    larger number is refused (`OpenError::Newer`, the file is not touched,
+    whatever `on_corrupt` says). Any change to a record struct needs a new
+    format number and a reader for the old one. The file is created `0600`
+    (an existing one is tightened), its directory `0700` if we create it.
+    redb is opened with `check_integrity_on_open`: it reads the whole file
+    once, so a damaged page is an error at start, not a panic later (our
+    release profile aborts on panic). redb's cache is 4 MiB (default 1 GiB).
+  - **Time.** Everything stored is wall-clock unix seconds. Message expiry
+    is stored as an absolute deadline, a delayed Will as `due_at`, a session
+    as `expires_at` when it is offline and as `saved_at + expiry` when it
+    was online at the last save. At start, `now = max(clock, saved_at)` where
+    `saved_at` is the clock of the newest batch. If the clock is earlier than
+    `saved_at` (no battery clock, boot in 1970) the downtime counts as zero
+    and one WARN says so. Known limit: a clock that jumps *forward* by years
+    after records were written (NTP after a 1970 boot) expires records whose
+    deadlines were computed from the wrong clock.
+  - **Restore** (`RouterState::enable_persistence`, called when the router is
+    spawned, so before any accept loop): retained messages newest first
+    (refused ones are counted as dropped); sessions newest first under
+    `max_persistent_sessions`, the subscription limits and budgets of a
+    normal SUBSCRIBE, the queue through the same `store_state` a disconnect
+    uses (budgets charged, queue capped, order kept). Every restored session
+    is offline: its expiry and Will are timers again. Records the file has
+    that were not restored (expired, refused, owner removed) are deleted at
+    the first flush. Owner check: a session whose password user is no longer
+    in the password file is removed (ADR-083); a certificate or anonymous
+    owner is kept (ACLs still apply to every delivery).
+  - **Shutdown.** After every connection has handed its state back (or the
+    grace period ended), `serve_listeners` asks the router for
+    `persist_finish`: one last batch, written durably, waited for (15 s at
+    most). A second signal (exit 130) skips it, like it skips everything.
+  - **What a crash loses.** A *connected* client's in-flight and outbox
+    messages live in its connection task, not in the session: a `kill -9`
+    loses what was on the wire to it; once it disconnects its state is
+    stored. Offline persistent sessions, queued messages, retained messages
+    and pending Wills lose at most one flush interval.
+  - **Startup failures.** Newer format, file in use (another broker on the
+    state directory) and `on_corrupt = "fail"` stop the start (exit 1). A
+    corrupt file (not a redb file, damaged pages) is renamed
+    `kestrel.redb.corrupt-<unix time>`. An I/O error (permissions, read-only
+    disk) logs an ERROR and the broker runs without persistence
+    (`persistence/enabled` = 0).
+  - **Not stored** (as ADR-084): QoS 0, expiry-0 sessions, statistics,
+    throttling, connections, `$SYS`. Bridge buffers (ADR-085) are memory only.
+- **Consequences:** the default memory summary grows by the 4 MiB cache
+  (about 206 MiB; `MemoryMax=220M` in the unit still fits). `$SYS` has 22
+  topics. `sync = "never"` or a long `flush_interval` is the answer for SD
+  cards; the guide says so.
+
+### ADR-090 — `kestrel bench`: a built-in load generator, with its own histogram
+- **Context:** the 0.2.0 announcement needs numbers people can reproduce and
+  compare with Mosquitto (milestone M3). A tool inside the binary means a user
+  needs nothing else, and the same generator measures any MQTT 5 broker.
+- **Decision:**
+  - `kestrel bench` lives in `crates/kestrel-mqtt/src/cmd/bench/` behind the
+    Cargo feature `bench` (on by default; `--no-default-features` strips it).
+    It uses the normal client library and the same connection flags as
+    `pub`/`sub` (TLS, `--cafile`, credentials).
+  - **Histogram:** our own, about 120 lines (`bench/hist.rs`): values in
+    nanoseconds, 128 buckets per doubling, so any percentile is within 0.8 %
+    of the truth, in a fixed 58 KiB, no allocation while recording. The
+    `hdrhistogram` crate was not used: it would be a new dependency (plus its
+    `num-traits` and, with default features, `flate2`/`base64`) for something
+    we can state and test in one page, and `cargo deny` is a hard gate.
+  - **Client API:** `AsyncClient::publish_start` returns before the
+    acknowledgement (`PendingPublish::wait` collects it later), so one task
+    can keep a window of QoS 1/2 messages in flight, in order. Without it a
+    generator needs a task per in-flight message, and message order would
+    depend on the task scheduler.
+  - **Cost of the generator:** payloads are built from a preallocated filler
+    (one allocation and one copy per message; the client's `TopicName` is
+    cloned per message too). That is not zero-allocation, so the tool reports
+    its own CPU use in every result and warns when it is probably the limit.
+- **Alternatives:** wrapping `mqtt-bench`/`emqtt-bench` (extra tools to install,
+  no QoS-2/TLS parity with our flags); `hdrhistogram` (see above).
+- **Consequences:** results carry `schema: "kestrel-bench/1"`; field names are
+  a contract for the scripts and docs.
+
+### ADR-091 — How `kestrel bench` measures: clock, window, load model
+- **Context:** published numbers must be honest. The usual ways a load test
+  flatters a broker are: latency measured from when the generator got round to
+  sending (coordinated omission), warm-up included in the average, loss
+  hidden by retrying, or a generator that is the real bottleneck.
+- **Decision:**
+  - **One clock.** Publishers and subscribers run in one process; every
+    payload carries its send time in nanoseconds on a single monotonic clock
+    (`std::time::Instant`), so latency is receive time minus that, with no
+    clock synchronisation. Latency against a broker that is not on this
+    machine is refused unless `--no-latency` (the tool does not claim to
+    measure networks).
+  - **Measured window.** A message counts if it was *sent* inside the window
+    (after `--warmup`), wherever it arrives; a drain period (`--drain`, ends
+    early after 500 ms of silence) lets late messages land before counting
+    loss.
+  - **Open loop with `--rate`:** the stamped time is the time the message was
+    *due*. A broker that falls behind makes latency grow instead of making
+    the generator quietly send less (no coordinated omission); the report
+    warns if less than 95 % of the requested messages were sent.
+  - **Closed loop without `--rate`:** publishers send as fast as the in-flight
+    window (`--window`, 32) allows. For QoS 1/2 they additionally pause while
+    more than `--outstanding` (500) messages are undelivered to the slowest
+    subscriber (`bench/` flow control from the subscribers' counters).
+    Without it a fast publisher overruns a slow subscriber's outbox and
+    Kestrel (correctly) disconnects that subscriber with `QuotaExceeded`: a
+    valid result, but not a throughput measurement. For QoS 0 there is no such
+    limit: loss under overload is the result. Latency in a closed loop is
+    queueing under full load (about outstanding / throughput); the matrix
+    therefore also has a paced run for latency at a realistic load.
+  - **Counts:** sent, acknowledged (QoS 1/2), refused, expected deliveries
+    (sent x copies), received, lost (expected minus received), duplicates
+    (the same sequence number twice in a row from one publisher), out of order
+    (a lower sequence number than one already seen from that publisher).
+    Non-adjacent duplicates are only visible as received > expected.
+  - **Refused connections** stop the run with "the broker refused or dropped
+    N of M connections: raise `max_connections_per_ip` / ...", and exit 1,
+    instead of reporting numbers for fewer clients than asked for.
+  - **Broker side:** with `--broker-pid` the tool samples CPU (from
+    `/proc/<pid>/stat`, or `ps` on macOS) and RSS once a second.
+    `kestrel admin stats` is read before and after when the credentials
+    given work; otherwise the run says so and goes on.
+- **Consequences:** sequence numbers are 32-bit per publisher (4 billion
+  messages); the generator needs about as much CPU as the broker, so on a
+  4-core board both compete: the docs say so and `--pin` in the runner
+  separates them.
+
+### ADR-092 — The benchmark matrix and runner (`scripts/bench/run-matrix.sh`)
+- **Context:** the user runs the benchmark on a Linux board with 16 GB RAM and
+  caps the broker's memory to 256 MB and 512 MB to behave like a gateway.
+- **Decision:**
+  - **Matrix:** transport {plain TCP, TLS} x QoS {0, 1} x payload {64 B,
+    1 KiB} x scenario {fanout 2 publishers to 8 subscribers, fanin 8
+    publishers to 1 subscriber, pair 4 + 4}, plus per transport one paced
+    latency run (4 pairs, 500 msg/s each, QoS 1, 64 B) and one connection run
+    (1000 CONNECT + SUBSCRIBE; connection rate and memory per connection),
+    for each cap {256M, 512M} and each broker. 112 runs of 15 s measured + 3 s
+    warm-up: about 40 minutes. QoS 2 is left out (it is the same path with
+    one more round trip) and `--quick` runs a 4-minute subset.
+  - **Memory cap:** `systemd-run --user --scope -p MemoryMax=<cap> -p
+    MemorySwapMax=0` (no root, cgroup v2), else `docker run --memory`, else no
+    cap with a loud message. The runner reads the limit actually applied from
+    the cgroup (`memory.max`) and writes it to `caps.txt`, because
+    `systemd-run --user` silently depends on the memory controller being
+    delegated to the user manager. A broker killed by the cap is recorded
+    ("BROKER DIED"), restarted, and the matrix goes on.
+  - **Safety:** a scratch directory (`mktemp -d`), `KESTREL_STATE_DIR` set for
+    every Kestrel process, no sudo, refuses busy ports (41883 and 46883,
+    never 1883/8883), kills what it started on exit or Ctrl-C.
+  - **Output:** `results/<date>-<host>/` with `env.txt` (uname, lscpu, free,
+    versions, governor), one JSON per run, `results.csv`, `summary.md`,
+    `caps.txt`, `failed-runs.txt`. The summary is built with `awk`, so the
+    board needs neither Python nor `jq`.
+  - Plain `bash` 3.2-compatible (macOS and Linux), checked with `shellcheck`.
+- **Consequences:** the numbers describe loopback on one machine with the
+  generator and the broker sharing CPUs (`--pin` splits them with `taskset`).
+
+### ADR-093 — Fairness rules for the Mosquitto comparison
+- **Decision:** Mosquitto (2.x, MQTT 5) runs the same matrix, on the same
+  machine, in the same cap, with `scripts/bench/mosquitto-bench.conf`:
+  - same ports and listeners, same certificate and key for TLS (a generated
+    ECDSA P-256 pair; both brokers negotiate whatever TLS 1.2/1.3 suite their
+    library prefers);
+  - anonymous clients on both (password hashing would measure Argon2 against
+    Mosquitto's PBKDF2 at connect time, which is a different question), no
+    persistence on both (`persistence false`; Kestrel `[persistence] enabled =
+    false`, switchable with `--kestrel-persistence on`);
+  - the same per-client limits where Mosquitto has an equivalent:
+    `max_inflight_messages 32` = `max_outbound_inflight`, queue 1000 messages
+    / 1 MiB, packet size 256 KiB, 2000 connections;
+  - logging at warnings only.
+  Differences that remain and are printed in `docs/benchmarks.md`: Kestrel
+  checks an ACL rule on every publish, subscribe and delivery (anonymous
+  clients get one role for `bench/#`) and Mosquitto has none; Kestrel has
+  per-IP connection and rate limits (raised in the benchmark config, Mosquitto
+  has none); Kestrel enforces byte budgets for queues and in-flight data
+  (Mosquitto has message and byte counts per client only); QoS 0 under
+  overload: Kestrel drops, Mosquitto buffers (so it shows no loss but
+  latency in seconds); Kestrel also publishes `$SYS` every 10 s, like
+  Mosquitto's `sys_interval`.
+- **Consequences:** the comparison is "defaults of a secure gateway broker vs.
+  Mosquitto with its checks off", which favours Mosquitto where checks cost
+  time; that is stated next to the numbers rather than hidden by tuning.
+
+### ADR-094 — MSRV raised from 1.88 to 1.90 (redb)
+- **Context:** the CI `msrv` job failed on the 0.2.0 branch: `redb` 5.0.1, the
+  database behind persistence (ADR-084, ADR-086), declares `rust-version =
+  1.90`. Every `redb` release since 3.0 needs 1.89 or newer; only the old 2.x
+  line (a different API) would build on 1.88.
+- **Decision:** raise the minimum supported Rust version to **1.90**, the case
+  ADR-069 allows ("raised only when a dependency or a security fix requires
+  it"). `Cargo.toml` (`rust-version`), the CI `msrv` job (`cargo +1.90 check`)
+  and the README badge and build line say 1.90.
+- **Alternatives:** pinning `redb` 2.x (a rewrite of the storage code against
+  an older API, with an unsupported line) or making persistence optional in
+  the MSRV job (the MSRV would then not describe the real binary).
+- **Consequences:** building from source needs Rust 1.90 (September 2025) or
+  newer. The released binaries, `.deb` packages and Docker image are not
+  affected, and the `no_std` crates are unchanged. The MSRV stays a dependency
+  decision: it moves again only when a dependency requires it.
+
 ---
 
 ## Open questions (to answer when we reach the phase)
@@ -1804,17 +2349,17 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 | ID | Question | Needed by | Notes |
 |----|----------|-----------|-------|
 | ~~Q1~~ | ~~musl or glibc~~ | — | **Closed:** static musl for tarballs, Docker and `.deb` (ADR-069). |
-| Q2 | **Admin API transport**: MQTT control topics (`$CONTROL/...`, Mosquitto dynsec style) vs. Unix domain socket vs. local HTTP? | Phase 7 | Recommendation: MQTT control topics — reuses auth/TLS/ACL, zero extra deps. |
+| ~~Q2~~ | ~~Admin API transport~~ | — | **Closed:** MQTT `$CONTROL` topics (ADR-071). |
 | ~~Q3~~ | ~~rustls crypto provider~~ | — | **Closed:** `ring` (ADR-056). |
 | ~~Q4~~ | ~~Certificate revocation~~ | — | **Closed:** CRL files, reloaded on SIGHUP (ADR-057). |
-| Q5 | Do you need **MQTT over WebSockets** (browser dashboards)? | Phase 7+ | Adds `tokio-tungstenite`. |
-| Q6 | **Persistence backend**: `redb`, `fjall`, or a custom append-only log? Flash type (eMMC, SD, raw NAND/UBIFS)? | Phase 9 | Drives write-amplification strategy. |
+| ~~Q5~~ | ~~MQTT over WebSockets~~ | — | **Closed:** yes, in 0.2.0 (ADR-071). |
+| ~~Q6~~ | ~~Persistence backend~~ | — | **Closed:** redb, on by default, 1 s batched flush (ADR-084). |
 | Q7 | **DDS library**: `hdds`, `rustdds` or `dust_dds`? Does it support dynamic types in Rust, armv7, our `cargo deny` policy? Interop with ROS 2? | Phase 10.1 spike (can run earlier) | Scope decided in ADR-027 (MQTT ↔ DDS bridge); candidate `hdds`. See [08](08-future-protocols.md) §3. |
 | ~~Q8~~ | ~~AMQP version~~ | — | **Closed:** AMQP dropped (ADR-027). |
 | Q9 | Is there a **real product / device** this will ship in (affects CRA classification, support period)? | Phase 8 | |
-| Q10 | Should the broker support **bridging** to an upstream cloud broker (edge → cloud)? | Phase 7+ | Very common on gateways. |
+| ~~Q10~~ | ~~Bridging~~ | — | **Closed:** yes, in 0.2.0 (ADR-071). |
 | ~~Q11~~ | ~~Logging target on device~~ | — | **Closed:** stderr only, text or JSON (ADR-051). |
 | ~~Q12~~ | ~~Project name availability~~ | — | **Closed:** `kestrel-*` crates free except `kestrel-cli`; binary crate published as `kestrel-mqtt` (ADR-069). |
 | ~~Q15~~ | ~~Registries~~ | — | **Closed for 0.1.0:** GHCR only; APT repository at 1.0 (ADR-069). |
-| ~~Q16~~ | ~~MSRV~~ | — | **Closed:** 1.88, raised only when a dependency or security fix requires it (ADR-069). |
-| Q17 | **First SDK boards**: which ESP32 variant (S3? RISC-V C3?) and which STM32 family? | Phase 5 (core) / after 0.1.0 (examples) | The boards you actually ship. |
+| ~~Q16~~ | ~~MSRV~~ | — | **Closed:** raised only when a dependency or security fix requires it (ADR-069); now 1.90 for redb (ADR-094). |
+| ~~Q17~~ | ~~First SDK boards~~ | — | **Closed:** ESP32-S3, STM32 F / H753 / U (ADR-071). |

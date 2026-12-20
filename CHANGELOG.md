@@ -8,6 +8,93 @@ every such change is listed here.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-XX
+
+Operable and restart-safe: the broker keeps its state across restarts, can be
+watched (`$SYS`, Prometheus) and managed while running (`kestrel admin`),
+comes with a load generator, and the embedded client gets a preview SDK.
+Upgrading from 0.1.0: nothing in your configuration needs to change.
+Persistence is on by default and creates `kestrel.redb` in the state
+directory; set `[persistence] enabled = false` to keep the 0.1.0 behaviour.
+WebSockets and bridging to cloud brokers move to 0.3.0. Building from source
+now needs Rust 1.90 (the persistence database requires it, ADR-094).
+
+### Added
+
+- **Admin over MQTT** (ADR-071, ADR-080, ADR-083): request/response commands
+  on `$CONTROL/kestrel/v1/…` (list or disconnect clients, list or delete
+  sessions, add, change or delete users, read or replace the ACL, reload,
+  statistics), allowed only to the `admin` role or an explicit rule, never
+  routed, retained or logged with their payload, every change audited. The
+  new `kestrel admin clients|sessions|users|acl|reload|stats` subcommands
+  speak it over TLS. Users and the ACL can be changed remotely when their
+  files are writable by the broker (`auth.password_file` and `acl.file`; under
+  the systemd unit keep them in `/var/lib/kestrel`, see the security guide).
+- **Embedded client SDK, preview** (ADR-072, `sdk/`): an `embassy` adapter for
+  `kestrel-client` (feature `embedded`, `no_std`) with TLS on the device
+  (`embedded-tls`, pinned CA), and examples for the ESP32-S3, the STM32H753ZI
+  (Ethernet) and the STM32U575 with the ST67 Wi-Fi module. They build in CI;
+  they have **not been run on hardware yet**. STM32F is a build target only.
+- **Quick start for Linux** (`examples/quickstart/`): a step-by-step guide and
+  three scripts: fake sensors and motors, a live terminal dashboard, and a
+  performance and admin console.
+- `kestrel bench`, a load generator in the binary (Cargo feature `bench`, on
+  by default): fan-out, fan-in and pair scenarios, QoS 0/1/2, payload size,
+  rate or full speed, connection-rate and memory-per-connection runs; reports
+  throughput, loss, duplicates, out-of-order, latency percentiles (HDR-style
+  histogram), its own CPU and the broker's CPU and memory; table, JSON and CSV
+  output. `scripts/bench/run-matrix.sh` runs the comparison matrix against
+  Kestrel and Mosquitto under memory caps; method and limits in
+  `docs/benchmarks.md` (ADR-090 to ADR-093).
+- `kestrel-client`: `AsyncClient::publish_start`, which hands a message to the
+  driver and returns before the acknowledgement (`PendingPublish::wait`), for
+  keeping several QoS 1/2 messages in flight from one task.
+- `$SYS/kestrel/…` statistics (retained, every `[sys] interval`), readable
+  only by the `admin` role or an explicit rule.
+- An optional Prometheus endpoint (`[metrics] bind`, `GET /metrics`), off
+  unless configured; built into the release binaries, `.deb` and Docker image
+  (Cargo feature `metrics`).
+
+- **Persistence across restarts** (ADR-084, ADR-086), on by default:
+  retained messages, persistent sessions (subscriptions, queued QoS 1/2
+  messages, in-flight state), and pending delayed Wills are kept in
+  `<state_dir>/kestrel.redb` ([redb](https://crates.io/crates/redb), safe
+  Rust) and loaded before the first client connects. A restart or `kill -9`
+  loses at most one flush interval (default 1 s); a graceful stop loses
+  nothing. New `[persistence]` section (`enabled`, `path`, `sync`,
+  `flush_interval`, `max_bytes`, `on_corrupt`) and
+  `$SYS/kestrel/persistence/{enabled,errors_total,bytes,last_flush_age_seconds,
+  dropped_total}`, also in `kestrel admin stats` and Prometheus. Time spent
+  down counts toward session, message and Will expiry; a clock that went
+  backwards counts as no downtime. A disk error never stops the broker; a
+  corrupt file is moved aside; a file from a newer Kestrel is refused. Cargo
+  feature `persistence` (on in the `kestrel` binary). The file holds payloads
+  in clear text: see the security guide.
+
+### Security
+
+- Deleting a user, or setting a new password, over `$CONTROL` now
+  disconnects that user's live connections (DISCONNECT `0x98`); a deleted
+  user's stored sessions are removed, so a new user with the same name does
+  not inherit them (ADR-083).
+- User names can no longer contain invisible Unicode format characters (such
+  as U+202E) that disguise names in lists and logs.
+- Documented: write access to `acl/set` or `users/set-password` equals full
+  admin; use `kestrel admin users` while the broker runs.
+
+### Fixed
+
+- A stale temporary file no longer blocks every later write of the password
+  or ACL file; a symlinked file stays a symlink; a refused `chown` (for
+  example under the systemd unit's system call filter) no longer aborts the
+  write.
+- Refused connections without credentials (health checks) no longer count in
+  `auth/failures_total`; they still count in `clients/refused_total`.
+- The development server certificate now carries Authority and Subject Key
+  Identifiers, so strict verifiers (Python 3.13) accept it. An older
+  development certificate without them is replaced at the next start; the
+  CA and the password are kept.
+
 ## [0.1.0] - 2026-12-01
 
 The first public release: an MQTT 5 broker for embedded Linux gateways,

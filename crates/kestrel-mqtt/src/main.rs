@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod admin_backend;
 mod cmd;
 mod config;
 #[allow(dead_code, reason = "Phase 6 contract: used by Writer A and Writer B")]
@@ -37,8 +38,11 @@ enum Command {
     Health(cmd::health::HealthArgs),
     /// Print a shell completion script.
     Completions(cmd::completions::CompletionsArgs),
-    /// Administration: manage the password file.
+    /// Administration: the password file, and a running broker.
     Admin(cmd::admin::AdminArgs),
+    /// Measure a broker: throughput, latency, connections, memory.
+    #[cfg(feature = "bench")]
+    Bench(cmd::bench::BenchArgs),
 }
 
 fn main() -> ExitCode {
@@ -50,5 +54,7 @@ fn main() -> ExitCode {
         Command::Health(args) => cmd::health::run(args),
         Command::Completions(args) => cmd::completions::run(args),
         Command::Admin(args) => cmd::admin::run(args),
+        #[cfg(feature = "bench")]
+        Command::Bench(args) => cmd::bench::run(args),
     }
 }

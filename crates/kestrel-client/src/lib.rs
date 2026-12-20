@@ -6,12 +6,15 @@
 //!   and the current time go in; bytes to send and [`Event`]s come out. The
 //!   same code runs on Linux and in ESP32 / STM32 firmware; `make nostd`
 //!   builds it for `thumbv7em-none-eabihf`.
+//! * [`embedded`] (feature **`embedded`**): drives the core over
+//!   `embedded-io-async` streams with `embassy-time`, `no_std`, for firmware
+//!   (examples in the repository's `sdk/`).
 //! * `AsyncClient` (feature **`tokio`**): drives the core over TCP for
 //!   `kestrel pub` / `kestrel sub` and the tests.
 //!
 //! Cargo **features** turn optional code on: `default = []` keeps the crate
-//! `no_std`; `tokio` pulls in tokio and `std`. Firmware simply doesn't
-//! enable it, so none of that code is even compiled there.
+//! `no_std` with no async runtime; `embedded` adds the firmware adapter;
+//! `tokio` pulls in tokio and `std`. What isn't enabled isn't compiled.
 //!
 //! ```
 //! use kestrel_client::{Client, ClientOptions, Event};
@@ -31,6 +34,8 @@
 extern crate alloc;
 
 mod client;
+#[cfg(feature = "embedded")]
+pub mod embedded;
 mod error;
 mod event;
 mod options;
@@ -46,7 +51,7 @@ pub use options::{ClientOptions, LastWill};
 #[cfg(feature = "tokio")]
 pub use tls::{Transport, insecure_tls_config, tls_config};
 #[cfg(feature = "tokio")]
-pub use tokio_adapter::{AsyncClient, Messages};
+pub use tokio_adapter::{AsyncClient, Messages, PendingPublish};
 
 // The types an application needs from the codec, re-exported so firmware
 // depends on one crate.

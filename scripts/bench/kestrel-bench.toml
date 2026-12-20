@@ -1,0 +1,63 @@
+# Kestrel configuration for benchmarking (scripts/bench/run-matrix.sh uses it).
+#
+# For a benchmark ONLY: anonymous clients may do everything under `bench/`,
+# per-IP safety limits are lifted (one load generator opens hundreds of
+# connections from one address), and the plain-TCP listener is on. Never use
+# this file on a network you don't control.
+#
+# The same broker serves both transports at once:
+#   TLS         127.0.0.1:18883   (Kestrel always has it; with no [tls] section it
+#                                  makes development credentials in $KESTREL_STATE_DIR;
+#                                  run-matrix.sh adds the same certificate Mosquitto uses)
+#   plain TCP   127.0.0.1:11883   ([listener.plain], needs the explicit allow_insecure_plain)
+#
+# Run it by hand:
+#   KESTREL_STATE_DIR=$(mktemp -d) kestrel broker -c scripts/bench/kestrel-bench.toml
+#   kestrel bench --no-tls -p 11883 --scenario fanout --publishers 2 --subscribers 4
+#
+# Fairness notes against scripts/bench/mosquitto-bench.conf: docs/benchmarks.md.
+
+[listener]
+bind = "127.0.0.1:18883"
+
+[listener.plain]
+bind = "127.0.0.1:11883"
+# The explicit key the config guide requires for a listener without TLS.
+allow_insecure_plain = true
+
+[limits]
+# The defaults (32 connections and 50 new connections per 10 s per IP) would
+# stop a load generator on one machine. Per-IP limit off = equal to max_connections.
+max_connections = 2000
+max_connections_per_ip = 2000
+max_connection_rate_per_ip = "100000/1s"
+max_handshaking = 100
+# Same in-flight window as the Mosquitto config (max_inflight_messages = 32).
+max_outbound_inflight = 32
+
+[auth]
+# Benchmark only: no password check (Argon2 would dominate connection setup;
+# Mosquitto runs with allow_anonymous true as well).
+allow_insecure_anonymous = true
+
+[acl]
+# Anonymous clients get exactly one role: read and write under bench/.
+anonymous_roles = ["bench"]
+
+[[acl.role]]
+name = "bench"
+rules = [{ allow = "readwrite", topic = "bench/#" }]
+
+[log]
+# Logging at `info` costs little, but a benchmark should not depend on a
+# terminal or a pipe: warnings only.
+level = "warn"
+
+# Persistence (0.2.0 stores retained messages and sessions in a file) is OFF for
+# the benchmark, like Mosquitto's `persistence false`. run-matrix.sh appends:
+#
+#   [persistence]
+#   enabled = false
+#
+# when the `kestrel` binary knows that section. To measure with persistence on,
+# run `run-matrix.sh --kestrel-persistence on`.
