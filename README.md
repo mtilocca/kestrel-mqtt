@@ -39,6 +39,28 @@ written in Rust, secure out of the box".
 > `kestrel bench` against your own workload, and tell us what breaks:
 > [open an issue](https://github.com/mtilocca/kestrel-mqtt/issues).
 
+## What's new in 0.2.0
+
+- **It remembers.** Retained messages, persistent sessions, queued QoS 1/2
+  messages and delayed Wills survive a restart, even `kill -9` (at most the
+  last second is lost).
+- **You can watch it.** `$SYS` statistics topics and an optional Prometheus
+  endpoint.
+- **You can manage it while it runs.** `kestrel admin` lists and kicks
+  clients, adds users, changes the ACL and reloads, over the same TLS port.
+  See [Admin and monitoring](docs/guide/admin.md).
+- **You can measure it.** `kestrel bench` is a built-in load generator with
+  latency percentiles, and `scripts/bench/` compares Kestrel with Mosquitto
+  under memory caps. Published numbers follow on the
+  [benchmarks page](docs/benchmarks.md).
+- **Embedded SDK preview** for ESP32-S3, STM32H753 and STM32U575
+  ([sdk/](sdk/README.md); builds, not yet run on hardware).
+- **A ten-minute quick start for Linux** with fake sensors and motors, a live
+  terminal dashboard and a performance console:
+  [examples/quickstart](examples/quickstart/README.md).
+
+Full list: [changelog](CHANGELOG.md).
+
 ## Why Kestrel
 
 - **Secure by default.** TLS 1.2/1.3 only, login required, access denied
@@ -161,6 +183,26 @@ troubleshooting table. On a real gateway, use your own certificate and users:
 New to MQTT? [examples/quickstart](examples/quickstart/README.md) is a
 ten-minute walk-through for Linux with fake sensor and motor data, a live
 terminal dashboard and a performance and admin console.
+
+## Help us test it
+
+0.2.0 is meant to be hammered. Good things to try, and to tell us about:
+
+- Follow the [quick start](examples/quickstart/README.md) on your own
+  machine or board, and note where you got stuck.
+- Run `kestrel bench` against your own workload, or the whole matrix in
+  [scripts/bench](scripts/bench/README.md), and compare it with the broker
+  you use today.
+- Restart it, or `kill -9` it, while clients are connected and queued
+  messages are waiting.
+- Point your real MQTT 5 clients at it. Kestrel speaks **MQTT 5 only**: with
+  Mosquitto's tools add `-V mqttv5`; older 3.1.1 clients are refused with a
+  clear error.
+- Break the limits on purpose: floods, oversized packets, slow readers.
+
+Bugs and questions: [open an issue](https://github.com/mtilocca/kestrel-mqtt/issues).
+Security problems: see [SECURITY.md](SECURITY.md), please don't use a public
+issue.
 
 ## Configuration
 

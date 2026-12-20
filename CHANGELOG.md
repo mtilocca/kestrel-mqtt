@@ -8,7 +8,7 @@ every such change is listed here.
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-XX
+## [0.2.0] - 2026-12-21
 
 Operable and restart-safe: the broker keeps its state across restarts, can be
 watched (`$SYS`, Prometheus) and managed while running (`kestrel admin`),
