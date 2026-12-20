@@ -150,6 +150,10 @@ The [getting-started guide](docs/guide/getting-started.md) has more, and a
 troubleshooting table. On a real gateway, use your own certificate and users:
 [security guide](docs/guide/security.md).
 
+New to MQTT? [examples/quickstart](examples/quickstart/README.md) is a
+ten-minute walk-through for Linux with fake sensor and motor data, a live
+terminal dashboard and a performance and admin console.
+
 ## Configuration
 
 Kestrel runs with safe defaults and no configuration file. To change
