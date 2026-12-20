@@ -440,7 +440,17 @@ where
         Ok(AuthDecision::Allow(principal)) => principal,
         Ok(AuthDecision::Refuse(reason)) => {
             debug!(?reason, "authentication refused");
-            config.counters.auth_failures.increment();
+            // A CONNECT with no credentials at all that is refused for being
+            // anonymous (what `kestrel health` and Docker health checks
+            // send every few seconds) is not a failed login: counting it
+            // would make `auth/failures_total` useless for alerting. It is
+            // still a refused connection (`Counters::refused`, ADR-083).
+            let anonymous_attempt = reason == ReasonCode::NotAuthorized
+                && connect.username.is_none()
+                && connect.password.is_none();
+            if !anonymous_attempt {
+                config.counters.auth_failures.increment();
+            }
             return Err(refuse(framed, reason, config).await);
         }
         Err(_elapsed) => {

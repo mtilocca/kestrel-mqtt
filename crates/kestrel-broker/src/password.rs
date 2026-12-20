@@ -81,8 +81,22 @@ pub struct PasswordFile {
     index: HashMap<String, usize>,
 }
 
+/// Invisible "format" characters (Unicode category Cf) that can disguise a
+/// name in a list or a log, e.g. U+202E (right-to-left override). A short
+/// explicit list instead of a Unicode table crate.
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{FEFF}')
+}
+
 /// A username must be usable in ACL rules and logs: 1–256 characters, no
-/// `:` (the file's separator), no whitespace or control characters, and
+/// `:` (the file's separator), no whitespace, control or invisible format
+/// characters, and
 /// none of MQTT's wildcard / separator characters `/ + #`, nor a leading `$`
 /// (ADR-059: substitution can't escape a topic level).
 pub fn validate_username(name: &str) -> Result<(), String> {
@@ -92,10 +106,12 @@ pub fn validate_username(name: &str) -> Result<(), String> {
     if name.starts_with('$') {
         return Err("a username can't start with '$'".into());
     }
-    if let Some(bad) = name
-        .chars()
-        .find(|c| matches!(c, ':' | '/' | '+' | '#') || c.is_whitespace() || c.is_control())
-    {
+    if let Some(bad) = name.chars().find(|c| {
+        matches!(c, ':' | '/' | '+' | '#')
+            || c.is_whitespace()
+            || c.is_control()
+            || is_format_char(*c)
+    }) {
         return Err(format!("a username can't contain {bad:?}"));
     }
     Ok(())
@@ -311,6 +327,21 @@ mod tests {
         iterations: 1,
         parallelism: 1,
     };
+
+    #[test]
+    fn invisible_format_characters_are_refused_in_usernames() {
+        for bad in [
+            "evil\u{202E}name",
+            "a\u{200B}b",
+            "a\u{00AD}b",
+            "\u{FEFF}a",
+            "a\u{2066}b",
+            "a\u{2060}b",
+        ] {
+            assert!(validate_username(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_username("zoë-日本").is_ok());
+    }
 
     #[test]
     fn hash_then_verify() {

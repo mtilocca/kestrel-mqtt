@@ -16,8 +16,25 @@ every such change is listed here.
   unless configured; built into the release binaries, `.deb` and Docker image
   (Cargo feature `metrics`).
 
+### Security
+
+- Deleting a user, or setting a new password, over `$CONTROL` now
+  disconnects that user's live connections (DISCONNECT `0x98`); a deleted
+  user's stored sessions are removed, so a new user with the same name does
+  not inherit them (ADR-083).
+- User names can no longer contain invisible Unicode format characters (such
+  as U+202E) that disguise names in lists and logs.
+- Documented: write access to `acl/set` or `users/set-password` equals full
+  admin; use `kestrel admin users` while the broker runs.
+
 ### Fixed
 
+- A stale temporary file no longer blocks every later write of the password
+  or ACL file; a symlinked file stays a symlink; a refused `chown` (for
+  example under the systemd unit's system call filter) no longer aborts the
+  write.
+- Refused connections without credentials (health checks) no longer count in
+  `auth/failures_total`; they still count in `clients/refused_total`.
 - The development server certificate now carries Authority and Subject Key
   Identifiers, so strict verifiers (Python 3.13) accept it. An older
   development certificate without them is replaced at the next start; the

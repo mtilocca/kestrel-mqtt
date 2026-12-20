@@ -28,7 +28,7 @@ use tokio::time::Instant;
 use tokio::sync::oneshot;
 
 use crate::admin::{ClientSummary, ListPage, SessionSummary, is_broker_topic, page_of};
-use crate::auth::{Action, Authorizer, Principal};
+use crate::auth::{Action, AuthMethod, Authorizer, Principal};
 use crate::outbox::{Budget, Charge, Outbox, delivery_overhead, outbox};
 use crate::retained::{MemoryRetainedStore, RetainOutcome, RetainedStore};
 use crate::router::{ConnectError, RouterConfig};
@@ -1402,6 +1402,45 @@ impl RouterState {
             .outbox
             .disconnect(DisconnectReason::AdministrativeAction);
         true
+    }
+
+    /// Disconnects every client logged in with this password user name
+    /// (`0x98`), for a deleted user or a changed password (ADR-083). With
+    /// `forget_sessions` their sessions also end, offline ones included, so a
+    /// user created later with the same name can't resume them; without it
+    /// the sessions stay for the user's next login. Returns how many
+    /// sessions were affected.
+    pub(crate) fn kick_user(
+        &mut self,
+        username: &str,
+        forget_sessions: bool,
+        now: Instant,
+    ) -> usize {
+        // Every session is persistent or online (or both), as in
+        // `list_sessions`. Collect the ids first: ending a session changes
+        // the sets we are reading.
+        let owned: Vec<ClientId> = self
+            .persistent
+            .iter()
+            .chain(self.online.keys())
+            .filter(|id| {
+                self.sessions.get(id).is_some_and(|s| {
+                    s.owner.method == AuthMethod::Password
+                        && s.owner.username.as_deref() == Some(username)
+                })
+            })
+            .cloned()
+            .collect::<HashSet<ClientId>>()
+            .into_iter()
+            .collect();
+        for id in &owned {
+            if forget_sessions {
+                self.delete_session(id, now);
+            } else {
+                self.kick(id);
+            }
+        }
+        owned.len()
     }
 
     /// Ends a session now: disconnects its client, forgets subscriptions and

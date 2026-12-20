@@ -1867,7 +1867,8 @@ mark as *Superseded* instead.
     anonymous clients are always refused, and a password user deleted from
     the file is refused even while still connected.
   - **Refusals** (in PUBACK / PUBREC; QoS 0 dropped; nothing runs): `0x87`
-    as above; `0x90` for a `$CONTROL` topic outside `$CONTROL/kestrel/v1/`;
+    as above; `0x90` Topic Name Invalid (not `0x91`) for a `$CONTROL` topic outside
+    `$CONTROL/kestrel/v1/`, a bare `$CONTROL`, or any `$SYS` topic;
     `0x83` when the Response Topic isn't exactly the requester's
     `reply_topic`.
   - **Odd spellings:** the RETAIN flag is ignored (the command runs, nothing
@@ -1894,8 +1895,8 @@ mark as *Superseded* instead.
   - **Audit:** one INFO line "admin change" per changing command (principal,
     command, target, error code). Payloads are never logged; JSON errors
     report only line and column, as serde's message can quote the input.
-- **Consequences:** a deleted or re-passworded user's existing connections
-  stay until kicked. Changing the development `admin` password leaves
+- **Consequences:** ~~a deleted or re-passworded user's existing connections
+  stay until kicked~~ (fixed in ADR-083). Changing the development `admin` password leaves
   `<state_dir>/admin-password` stale (WARN). With the systemd unit,
   `/etc/kestrel` is read-only: files edited over `$CONTROL` must live under
   `/var/lib/kestrel`, else the answer is `read_only`.
@@ -1913,7 +1914,8 @@ mark as *Superseded* instead.
     client publish to `$SYS`, admins included.
   - **Definitions:** `clients_refused_total` = closed before a successful
     CONNACK (limits, rate, TLS handshake, login, protocol; a
-    `kestrel health` probe without credentials counts);
+    `kestrel health` probe without credentials counts, but it is not an
+    `auth_failures_total`, ADR-083);
     `messages_denied_total` = publishes, deliveries and Wills refused;
     `messages_dropped_total` = queue / budget drops, write discards, expiry.
   - **Metrics:** Cargo feature `metrics`, **not** in default builds;
@@ -1944,6 +1946,52 @@ mark as *Superseded* instead.
     mixing parameters still differs in timing for the minority.
   - Still open: shared name space for certificate and password users; all
     anonymous clients share one session owner.
+
+
+### ADR-083 — Admin API security review: fixes and decisions
+- **Context:** an independent review of the 0.2.0 admin API (ADR-080..082).
+- **Decision:**
+  - **Sessions after `users/delete` / `users/set-password` (F1).**
+    `RouterHandle::kick_user(name, forget_sessions)` disconnects every live
+    connection of that *password* user with DISCONNECT `0x98` after the file
+    was written. On delete the user's **sessions are deleted too**, offline
+    ones included (as `sessions/delete`: subscriptions and queue forgotten,
+    delayed Wills published), so a user created later with the same name
+    starts empty; we chose deleting over tagging sessions with a user
+    generation because it needs no new state. On set-password the stored
+    sessions stay (same person, new secret). Certificate users with the same
+    name are untouched. `Admin::check` still refuses a deleted user (second
+    lock). Not covered: a user removed by editing the file and reloading
+    (SIGHUP) keeps connections until they end, and a login that passed
+    authentication just before a delete could still reach the router; the
+    next delete or restart ends it.
+  - **Temporary file (F2, F4).** `files::replace` names the temp file with
+    the process id and a counter, removes a leftover of that name once and
+    retries, and resolves symlinks first, so the link stays and the real
+    file is replaced.
+  - **Owner (F3).** `fchown` is called only if the new file's owner differs
+    from the original's, and a refusal (`EPERM`, a seccomp filter) is logged
+    once at WARN and not fatal; the mode is still kept. Same function for the
+    development certificate.
+  - **Usernames (F5).** Unicode format characters (U+00AD, U+200B..U+200F,
+    U+202A..U+202E, U+2060..U+2064, U+2066..U+2069, U+FEFF) are refused with
+    the other control characters, by every way of making a user.
+  - **Counters (F8).** A CONNECT with no username and no password refused
+    because anonymous access is off does **not** count in
+    `auth_failures_total` (health checks send these); it still counts in
+    `clients_refused_total` (a refused connection, by its definition in
+    ADR-081). Wrong passwords, unknown users and throttled logins count as
+    before. Alert on `auth_failures_total`.
+  - **Reason code (F9).** A `$CONTROL` topic outside `kestrel/v1/` (and a
+    bare `$CONTROL`) gets `0x90 Topic Name Invalid`, as the code always did.
+  - **Documentation (F6, F7).** Use `kestrel admin users` while the broker
+    runs (no lock is shared with the offline `admin passwd`); write access to
+    `acl/set` or `users/set-password` equals full admin.
+- **Consequences:** an admin changing their own password is disconnected
+  after the reply. Under the shipped systemd unit `/etc/kestrel` is read-only
+  (`ReadOnlyPaths`), so admin writes there fail (`read_only`) whatever the
+  system call filter says; keep the files under `/var/lib/kestrel` or add
+  `ReadWritePaths=` for them.
 
 
 ---

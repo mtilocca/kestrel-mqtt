@@ -44,8 +44,12 @@ pub struct Counters {
     pub bytes_sent: Counter,
     /// PUBLISH packets refused by the ACL or the `$SYS` / `$CONTROL` rules.
     pub publishes_denied: Counter,
-    /// Logins refused (bad password, not allowed, throttled).
+    /// Failed logins (bad password, unknown user, throttled, bad certificate
+    /// identity). A CONNECT without credentials refused because anonymous
+    /// access is off is *not* counted here (health checks send those); it
+    /// is counted in `refused`.
     pub auth_failures: Counter,
-    /// Connections refused: limits, rate, failed login, protocol errors.
+    /// Connections refused: limits, rate, failed login, anonymous attempts
+    /// while anonymous access is off, protocol errors.
     pub refused: Counter,
 }

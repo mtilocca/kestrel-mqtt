@@ -241,9 +241,11 @@ pub struct Stats {
     pub clients_connected: u64,
     /// `limits.max_connections`.
     pub clients_maximum: u64,
-    /// Connections refused (limits, rate, failed login, protocol errors).
+    /// Connections refused (limits, rate, failed login, anonymous attempts
+    /// while anonymous access is off, protocol errors).
     pub clients_refused_total: u64,
-    /// Failed logins.
+    /// Failed logins: wrong password, unknown user, throttled. Not a CONNECT
+    /// without credentials (health checks), which only counts as refused.
     pub auth_failures_total: u64,
     /// Sessions held, online and offline.
     pub sessions_count: u64,

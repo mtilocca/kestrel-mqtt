@@ -267,6 +267,7 @@ impl Admin {
                     let add = command == command::USERS_ADD;
                     let phc = self.hash(&user, add).await?;
                     let name = user.username;
+                    let who = name.clone();
                     blocking(move || {
                         if add {
                             backend.add_user(&name, phc)
@@ -274,7 +275,13 @@ impl Admin {
                             backend.set_password(&name, phc)
                         }
                     })
-                    .await
+                    .await?;
+                    // A new password ends the sessions logged in with the
+                    // old one (the stored sessions stay for the next login).
+                    if !add {
+                        self.kick_user(who, false).await?;
+                    }
+                    Ok(())
                 }
                 command::USERS_DELETE => {
                     let user: UserRef = params(payload)?;
@@ -289,7 +296,12 @@ impl Admin {
                             "you can't delete the user you are logged in as",
                         ));
                     }
-                    blocking(move || backend.delete_user(&user.username)).await
+                    let name = user.username.clone();
+                    blocking(move || backend.delete_user(&user.username)).await?;
+                    // Their connections and stored sessions end too: a user
+                    // created later with this name must not inherit them
+                    // (ADR-083).
+                    self.kick_user(name, true).await
                 }
                 command::ACL_SET => {
                     let acl: AclDocument = params(payload)?;
@@ -305,6 +317,16 @@ impl Admin {
         }
         .await;
         (target, result.map(|()| Outcome::Done))
+    }
+
+    /// Disconnects the live connections of a password user, after the file
+    /// changed (see `RouterState::kick_user`).
+    async fn kick_user(&self, username: String, forget_sessions: bool) -> Result<(), AdminError> {
+        self.router
+            .kick_user(username, forget_sessions)
+            .await
+            .map(|_| ())
+            .map_err(|_| internal("the broker is shutting down"))
     }
 
     /// Checks a new password and hashes it.

@@ -122,6 +122,14 @@ roles = ["admin"]          # built in: everything, $SYS included
   never delivered.
 - Rules are checked again at every delivery, so after a change (and a
   reload) stored and queued messages follow the new rules.
+- Rights on `$CONTROL/kestrel/v1/…` can be given per role like any topic, but
+  **write access to `acl/set` or `users/set-password` is the same as full
+  admin**: whoever can call them can give themselves every right or take over
+  any user, so the broker. Delegate only the read-only commands
+  (`clients/list`, `sessions/list`, `stats`) to non-admin roles.
+- With the broker running, manage users with `kestrel admin users …`; the
+  offline `kestrel admin passwd` has no lock shared with the running broker
+  and is for a stopped broker or first setup.
 - No user name is special: a user called `admin` gets nothing unless a rule
   gives it the role.
 

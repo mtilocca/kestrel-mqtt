@@ -195,6 +195,11 @@ pub(crate) enum RouterCmd {
         client_id: String,
         reply: oneshot::Sender<bool>,
     },
+    KickUser {
+        username: String,
+        forget_sessions: bool,
+        reply: oneshot::Sender<usize>,
+    },
 }
 
 /// How a connection talks to the router. Cheap to clone (one per connection).
@@ -418,6 +423,25 @@ impl RouterHandle {
         rx.await.map_err(|_| RouterClosed)
     }
 
+    /// Disconnects every client logged in as this password user (`0x98`).
+    /// With `forget_sessions` their sessions are ended too (a deleted user);
+    /// without it they stay (a changed password). Returns how many sessions
+    /// it touched.
+    pub async fn kick_user(
+        &self,
+        username: String,
+        forget_sessions: bool,
+    ) -> Result<usize, RouterClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(RouterCmd::KickUser {
+            username,
+            forget_sessions,
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| RouterClosed)
+    }
+
     /// Bytes of PUBLISH messages handed to the router and not processed yet.
     #[must_use]
     pub fn in_flight_bytes(&self) -> usize {
@@ -571,6 +595,13 @@ fn handle(state: &mut RouterState, cmd: RouterCmd) {
         RouterCmd::DeleteSession { client_id, reply } => {
             let _ = reply.send(state.delete_session(&client_id, Instant::now()));
         }
+        RouterCmd::KickUser {
+            username,
+            forget_sessions,
+            reply,
+        } => {
+            let _ = reply.send(state.kick_user(&username, forget_sessions, Instant::now()));
+        }
     }
 }
 
@@ -609,6 +640,71 @@ mod tests {
             Some(Outbound::Deliver(d)) => String::from_utf8(d.message.payload.to_vec()).unwrap(),
             other => panic!("expected a delivery, got {other:?}"),
         }
+    }
+
+    fn password_user(name: &str, client: &str) -> SessionRequest {
+        SessionRequest {
+            clean_start: true,
+            expiry_secs: 3600,
+            principal: crate::Principal {
+                username: Some(name.into()),
+                method: crate::auth::AuthMethod::Password,
+                client_id: client.into(),
+            },
+            peer: None,
+        }
+    }
+
+    /// `kick_user`: a deleted user's clients are disconnected and their
+    /// sessions (offline ones too) are gone, so a user created later with
+    /// the same name starts empty; a changed password only disconnects.
+    #[tokio::test]
+    async fn kick_user_disconnects_and_optionally_forgets_sessions() {
+        let (router, _task) = spawn_router(RouterConfig::default());
+        let online = router
+            .connect_session(
+                "bob-on".into(),
+                ConnectionId::new(),
+                password_user("bob", "bob-on"),
+            )
+            .await
+            .unwrap();
+        let mut online_box = online.outbox;
+        // An offline session of bob's, and someone else's session.
+        let off = ConnectionId::new();
+        router
+            .connect_session("bob-off".into(), off, password_user("bob", "bob-off"))
+            .await
+            .unwrap();
+        router.disconnect(off, None).await.unwrap();
+        let _alice = router
+            .connect_session(
+                "alice".into(),
+                ConnectionId::new(),
+                password_user("alice", "alice"),
+            )
+            .await
+            .unwrap();
+
+        // Password change: disconnected, sessions kept.
+        assert_eq!(router.kick_user("bob".into(), false).await, Ok(2));
+        assert_eq!(
+            online_box.recv().await,
+            Some(Outbound::Disconnect(DisconnectReason::AdministrativeAction))
+        );
+        let sessions = router.list_sessions(None, 10).await.unwrap();
+        assert_eq!(sessions.items.len(), 3);
+
+        // Deleted user: both sessions end, alice's stays.
+        assert_eq!(router.kick_user("bob".into(), true).await, Ok(2));
+        let sessions = router.list_sessions(None, 10).await.unwrap();
+        let ids: Vec<&str> = sessions
+            .items
+            .iter()
+            .map(|s| &*s.client_id as &str)
+            .collect();
+        assert_eq!(ids, ["alice"]);
+        assert_eq!(router.kick_user("nobody".into(), true).await, Ok(0));
     }
 
     #[tokio::test]

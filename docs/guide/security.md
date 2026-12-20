@@ -61,6 +61,16 @@ sudo systemctl reload kestrel
 password_file = "/etc/kestrel/passwd"
 ```
 
+**While the broker runs, change users with `kestrel admin users …` (over
+`$CONTROL`), not with `kestrel admin passwd`.** The broker serialises its own
+writes to the password file, but the offline `admin passwd` command takes no
+lock shared with it: if both write at once, one change can be lost. Use
+`admin passwd` for initial setup or while the broker is stopped. A user
+deleted, or given a new password, over `$CONTROL` is disconnected at once
+(`0x98`); a deleted user's stored sessions are removed too. After editing the
+file by hand and reloading, existing connections of a removed user stay until
+they end.
+
 `add` asks for the password twice (or reads one line with
 `--password-stdin`); `reload` is the same as `kill -HUP <pid>`. The file holds Argon2id hashes (OWASP parameters: 19 MiB, 2 passes), never
 passwords. `kestrel admin passwd` keeps the file's owner and permissions.

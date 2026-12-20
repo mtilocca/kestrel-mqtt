@@ -570,7 +570,8 @@ fn users_acl_and_reload() {
     assert_eq!(ops.command("acl/get", &json!({}))["data"], acl);
     broker.wait_for_log("auth.allow_insecure_anonymous");
 
-    // A user deleted while connected loses its admin rights.
+    // A user deleted while connected is disconnected (and `Admin::check` still
+    // refuses a password user missing from the file, as a second lock).
     add_user(&broker.dir, "ops2");
     let mut with_ops2 = acl.clone();
     with_ops2["users"]
@@ -581,8 +582,7 @@ fn users_acl_and_reload() {
     assert_ok(&ops.command("reload", &json!({})));
     let mut ops2 = Client::connect(&broker, "ops2", "ops2");
     assert_ok(&ops.command("users/delete", &json!({"username": "ops2"})));
-    let request = ops2.request("stats", "{}");
-    assert_eq!(ops2.puback(request), ReasonCode::NotAuthorized);
+    assert_eq!(ops2.disconnect_reason(), ReasonCode::AdministrativeAction);
 
     // Audit lines name who and what, never a password.
     broker.wait_for_log("users/set-password");
@@ -606,6 +606,124 @@ fn users_acl_and_reload() {
         assert!(!log.contains(secret), "{secret} in the log");
     }
     drop(publish);
+}
+
+/// A persistent connect (session kept 10 minutes) as this user.
+fn persistent(id: &str, user: &str, password: &str) -> Connect {
+    let mut connect = connect_packet(id, user, password);
+    connect.clean_start = false;
+    connect.properties.session_expiry_interval = Some(600);
+    connect
+}
+
+#[test]
+fn deleting_a_user_or_changing_a_password_ends_their_connections() {
+    let broker = Broker::start("kickuser", "");
+    let mut ops = Client::connect(&broker, "ops", "ops");
+    // `dev1` may use `devices/dev1/#` (see ACL above); it is in the file
+    // with PASSWORD, and is deleted and re-created here.
+    let new = json!({"username": "dev1", "password": "first-secret-pw"});
+    assert_ok(&ops.command("users/delete", &json!({"username": "dev1"})));
+    assert_ok(&ops.command("users/add", &new));
+
+    // Set-password: the old connection gets 0x98 and is closed; the stored
+    // session stays and the new password works.
+    let mut dev1 = Client::connect_with(&broker, persistent("b1", "dev1", "first-secret-pw"));
+    assert_eq!(dev1.subscribe("a/b"), ReasonCode::Success);
+    let changed = json!({"username": "dev1", "password": "second-secret-pw"});
+    assert_ok(&ops.command("users/set-password", &changed));
+    assert_eq!(dev1.disconnect_reason(), ReasonCode::AdministrativeAction);
+    assert!(dev1.read().is_none(), "the connection is closed");
+    // The router notices the closed connection within a second.
+    let mut b1 = json!(null);
+    for _ in 0..50 {
+        let sessions = ops.command("sessions/list", &json!({}));
+        let items = sessions["data"]["items"].as_array().unwrap();
+        b1 = items
+            .iter()
+            .find(|i| i["client_id"] == "b1")
+            .unwrap()
+            .clone();
+        if b1["connected"] == false {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        (b1["connected"].clone(), b1["subscriptions"].clone()),
+        (json!(false), json!(1))
+    );
+    let mut dev1 = Client::connect_with(&broker, persistent("b1", "dev1", "second-secret-pw"));
+
+    // Delete: the connection ends, the user can't come back, and the stored
+    // session is gone, so a user created again with this name starts empty.
+    let mut other = Client::connect_with(&broker, persistent("b2", "dev1", "second-secret-pw"));
+    assert_ok(&ops.command("users/delete", &json!({"username": "dev1"})));
+    for client in [&mut dev1, &mut other] {
+        assert_eq!(client.disconnect_reason(), ReasonCode::AdministrativeAction);
+        assert!(client.read().is_none());
+    }
+    let (_, reason) = Client::try_connect(&broker, persistent("b1", "dev1", "second-secret-pw"));
+    assert_eq!(reason, ReasonCode::BadUserNameOrPassword);
+    let sessions = ops.command("sessions/list", &json!({}));
+    assert_eq!(names(&sessions, "client_id"), ["ops"]);
+    assert_ok(&ops.command("users/add", &new));
+    let mut again = Client::connect_with(&broker, persistent("b1", "dev1", "first-secret-pw"));
+    let sessions = ops.command("sessions/list", &json!({}));
+    let items = sessions["data"]["items"].as_array().unwrap();
+    let b1 = items.iter().find(|i| i["client_id"] == "b1").unwrap();
+    assert_eq!(
+        b1["subscriptions"], 0,
+        "the old subscription was not inherited"
+    );
+    // The new login is a fresh, working connection.
+    let publish = again.publish("devices/dev1/x", "1");
+    assert_eq!(again.puback(publish), ReasonCode::Success);
+}
+
+#[test]
+fn usernames_with_invisible_format_characters_are_refused() {
+    let broker = Broker::start("formatchars", "");
+    let mut ops = Client::connect(&broker, "ops", "ops");
+    let evil = json!({"username": "ad\u{202E}min", "password": "some-secret-pw"});
+    assert_eq!(code(&ops.command("users/add", &evil)), "bad_request");
+    let status = Command::new(KESTREL)
+        .args([
+            "admin",
+            "passwd",
+            "add",
+            "ad\u{202E}min",
+            "--password-stdin",
+        ])
+        .args(["--memory-kib", "64", "--iterations", "1", "--file"])
+        .arg(broker.dir.join("passwd2"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    assert!(!broker.dir.join("passwd2").exists());
+}
+
+#[test]
+fn anonymous_attempts_are_refused_but_not_counted_as_failed_logins() {
+    let broker = Broker::start("anonfail", "");
+    let mut ops = Client::connect(&broker, "ops", "ops");
+    // What `kestrel health` sends: no credentials at all.
+    let (_, reason) = Client::try_connect(&broker, Connect::new("probe", 60));
+    assert_eq!(reason, ReasonCode::NotAuthorized);
+    std::thread::sleep(Duration::from_millis(100));
+    let stats = ops.command("stats", &json!({}));
+    assert_eq!(stats["data"]["auth_failures_total"], 0);
+    assert_eq!(stats["data"]["clients_refused_total"], 1);
+    // A wrong password does count.
+    let (_, reason) = Client::try_connect(&broker, connect_packet("x", "ops", "wrong"));
+    assert_eq!(reason, ReasonCode::BadUserNameOrPassword);
+    std::thread::sleep(Duration::from_millis(100));
+    let stats = ops.command("stats", &json!({}));
+    assert_eq!(stats["data"]["auth_failures_total"], 1);
+    assert_eq!(stats["data"]["clients_refused_total"], 2);
 }
 
 #[test]
@@ -717,6 +835,9 @@ fn control_messages_are_never_routed_retained_or_redirected() {
     // Other $CONTROL topics are nobody's.
     let other = ops.publish("$CONTROL/dynamic-security/v1", "{}");
     assert_eq!(ops.puback(other), ReasonCode::TopicNameInvalid);
+    // A bare `$CONTROL` is the same: Topic Name Invalid (0x90).
+    let bare = ops.publish("$CONTROL", "{}");
+    assert_eq!(ops.puback(bare), ReasonCode::TopicNameInvalid);
 
     // A Will can't be a command (or fake a statistic), even for an admin.
     for topic in ["$CONTROL/kestrel/v1/reload", "$SYS/kestrel/version"] {
