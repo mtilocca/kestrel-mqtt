@@ -97,11 +97,21 @@ connection unless `--no-tls --i-know` (dev only).
 ## `kestrel bench`
 
 ```
-kestrel bench --publishers 50 --subscribers 50 --topic 'bench/{id}' \
-              --qos 1 --payload 256 --rate 2000 --duration 60s --out results.json
+kestrel bench --scenario pair --publishers 4 --subscribers 4 \
+              --qos 1 --payload 64 --rate 500 --duration 15 --warmup 3 \
+              --broker-pid 1234 --json
+kestrel bench --connections-only --connections 1000 --broker-pid 1234
 ```
-Reports: connect time, msgs/s in/out, p50/p90/p99/p999/max latency (timestamp
-embedded in payload), errors, broker RSS (from `$SYS` if permitted).
+Feature `bench` (on by default). Same connection flags as `pub` and `sub`
+(`-H`, `-p`, `--no-tls`, `--cafile`, `-u`, `-P`). Scenarios: `fanout`, `fanin`,
+`pair`; `--rate` is per publisher (0 = as fast as the broker lets it, with
+`--window` QoS 1/2 messages in flight and `--outstanding` end-to-end flow
+control). Reports msgs/s and bytes/s sent and received, loss, duplicates,
+out-of-order, latency p50/p90/p99/p99.9/max (send time embedded in the
+payload; only for a broker on this machine), the generator's own CPU, and with
+`--broker-pid` the broker's CPU and RSS. Output: a table, `--json` (schema
+`kestrel-bench/1`), `--csv`, `--csv-out FILE`. Method and limits:
+[benchmarks.md](benchmarks.md); user guide: [guide/benchmarking.md](guide/benchmarking.md).
 
 ## Broker config <a name="broker-config"></a>
 

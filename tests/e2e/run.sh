@@ -4,8 +4,10 @@
 #   smoke        tests/e2e/smoke.sh: CLI, config, start/stop, kestrel + mosquitto clients
 #   integration  pytest + Paho: MQTT features one by one against a real broker
 #   e2e          e2e_scenario.py: sensors, dashboard, actuators, CLI at once
+#   crash        crash_loop.py: kill -9 the broker N times, lose nothing (optional,
+#                not in the default set; N = $CRASH_ROUNDS, default 20, 100 for a release)
 #
-# usage: tests/e2e/run.sh [unit|smoke|integration|e2e ...]   (default: all)
+# usage: tests/e2e/run.sh [unit|smoke|integration|e2e|crash ...]   (default: all but crash)
 set -u
 cd "$(dirname "$0")/../.."
 E2E=tests/e2e
@@ -43,6 +45,7 @@ for level in "${LEVELS[@]}"; do
     smoke)       run smoke bash "$E2E/smoke.sh" ;;
     integration) run integration "$PY" -m pytest -q -p no:cacheprovider "$E2E" ;;
     e2e)         run e2e "$PY" "$E2E/e2e_scenario.py" ;;
+    crash)       run crash "$PY" "$E2E/crash_loop.py" ;;
     *) echo "unknown level: $level"; exit 2 ;;
   esac
 done

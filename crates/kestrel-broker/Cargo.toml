@@ -17,6 +17,9 @@ workspace = true
 # The Prometheus text endpoint (ADR-081). Off by default: most gateways
 # don't run a scraper.
 metrics = ["tokio/io-util"]
+# Sessions and retained messages survive restarts (redb, ADR-084). Embedded
+# builds that never restart can drop it.
+persistence = ["dep:redb", "dep:postcard"]
 
 [dependencies]
 kestrel-core.workspace = true
@@ -41,6 +44,8 @@ arc-swap = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 kestrel-codec.workspace = true
+redb = { workspace = true, optional = true }
+postcard = { workspace = true, optional = true }
 # OS randomness for the dummy password hash (ADR-065).
 getrandom = { workspace = true, features = ["std"] }
 # --- end Writer B ---

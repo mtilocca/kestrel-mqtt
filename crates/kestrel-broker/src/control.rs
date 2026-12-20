@@ -269,13 +269,33 @@ pub struct Stats {
     pub memory_rss_bytes: u64,
     /// Bytes currently held against the broker's memory budgets.
     pub memory_budget_used_bytes: u64,
+    /// 1 while sessions and retained messages are written to disk, 0 when
+    /// persistence is off or could not start (ADR-084). The persistence
+    /// fields have serde defaults, so an older client still reads a newer
+    /// broker's reply and the other way round.
+    #[serde(default)]
+    pub persistence_enabled: u64,
+    /// Failed disk writes and unreadable records.
+    #[serde(default)]
+    pub persistence_errors_total: u64,
+    /// Size of the persistence file.
+    #[serde(default)]
+    pub persistence_bytes: u64,
+    /// Seconds the oldest change has waited to reach the disk; 0 = up to
+    /// date. Above the flush interval for long: writes are failing.
+    #[serde(default)]
+    pub persistence_last_flush_age_seconds: u64,
+    /// Changes not stored: the file is at `persistence.max_bytes`, or a
+    /// record did not fit the memory budgets at startup.
+    #[serde(default)]
+    pub persistence_dropped_total: u64,
 }
 
 impl Stats {
     /// Every number with its topic name under [`SYS_PREFIX`]: the single
     /// list behind `$SYS` and Prometheus, so they can't disagree.
     #[must_use]
-    pub fn values(&self) -> [(&'static str, u64); 16] {
+    pub fn values(&self) -> [(&'static str, u64); 21] {
         [
             ("uptime_seconds", self.uptime_seconds),
             ("clients/connected", self.clients_connected),
@@ -293,6 +313,14 @@ impl Stats {
             ("retained/bytes", self.retained_bytes),
             ("memory/rss_bytes", self.memory_rss_bytes),
             ("memory/budget_used_bytes", self.memory_budget_used_bytes),
+            ("persistence/enabled", self.persistence_enabled),
+            ("persistence/errors_total", self.persistence_errors_total),
+            ("persistence/bytes", self.persistence_bytes),
+            (
+                "persistence/last_flush_age_seconds",
+                self.persistence_last_flush_age_seconds,
+            ),
+            ("persistence/dropped_total", self.persistence_dropped_total),
         ]
     }
 }
@@ -385,6 +413,19 @@ mod tests {
         for (i, (name, _)) in values.iter().enumerate() {
             assert!(values.iter().skip(i + 1).all(|(other, _)| other != name));
         }
+    }
+
+    #[test]
+    fn stats_from_an_older_broker_still_parse() {
+        // Without the persistence fields (a 0.2.0-rc broker).
+        let json = r#"{"version":"0.2.0","uptime_seconds":1,"clients_connected":0,
+            "clients_maximum":1,"clients_refused_total":0,"auth_failures_total":0,
+            "sessions_count":0,"messages_received_total":0,"messages_sent_total":0,
+            "bytes_received_total":0,"bytes_sent_total":0,"messages_dropped_total":0,
+            "messages_denied_total":0,"retained_count":0,"retained_bytes":0,
+            "memory_rss_bytes":0,"memory_budget_used_bytes":0}"#;
+        let parsed: Result<Stats, _> = serde_json::from_str(json);
+        assert_eq!(parsed.ok().map(|s| s.persistence_enabled), Some(0));
     }
 
     #[test]

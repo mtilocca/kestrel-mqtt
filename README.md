@@ -18,7 +18,7 @@
   <br>
   <img alt="no_std client and codec" src="https://img.shields.io/badge/no__std-client%20%2B%20codec-purple">
   <img alt="targets" src="https://img.shields.io/badge/targets-x86__64%20%C2%B7%20aarch64%20%C2%B7%20armv7-informational">
-  <img alt="binary about 3 MB" src="https://img.shields.io/badge/binary-~3%20MB-brightgreen">
+  <img alt="binary about 4 MB" src="https://img.shields.io/badge/binary-~4%20MB-brightgreen">
   <img alt="0.x preview" src="https://img.shields.io/badge/stage-0.x%20preview-yellow">
 </p>
 
@@ -32,17 +32,21 @@ and buffer memory-bounded, and no `unsafe` code. Think "Mosquitto-sized,
 written in Rust, secure out of the box".
 
 > [!NOTE]
-> **0.1.0 is a preview.** It's the first public release: secure by default and
-> tested hard, but young. Configuration keys may still change between `0.x`
-> releases (the [changelog](CHANGELOG.md) lists every change).
+> **0.2.0 is a preview, and beta testers are welcome.** Secure by default and
+> tested hard, but young: configuration keys may still change between `0.x`
+> releases (the [changelog](CHANGELOG.md) lists every change). Try the
+> [ten-minute quick start](examples/quickstart/README.md), run
+> `kestrel bench` against your own workload, and tell us what breaks:
+> [open an issue](https://github.com/mtilocca/kestrel-mqtt/issues).
 
 ## Why Kestrel
 
 - **Secure by default.** TLS 1.2/1.3 only, login required, access denied
   unless a rule allows it, even with no configuration at all. Plain TCP or
   anonymous access need an explicit `allow_insecure_*` setting.
-- **Small.** One static binary of about 3 MB (broker and tools), a Docker
-  image of about 3 MB, about 13 KB of memory per idle connection.
+- **Small.** One static binary of about 4 MB (broker, tools and load
+  generator), a Docker image of a similar size, under 20 KB of memory per
+  idle connection.
 - **Bounded memory.** Designed for 256 MB devices: connections, queues,
   subscriptions and retained messages all have byte budgets, and the broker
   is tested against memory-exhaustion and login-flooding attacks.
@@ -68,7 +72,7 @@ take the device down and where the code has to be memory-safe and auditable.
 | Language | Safe Rust; `unsafe` is forbidden by a lint; the MQTT parser is fuzzed | C (Mosquitto, NanoMQ): very efficient, but parsing network input in C is where memory-corruption bugs come from. Erlang (EMQX), Java (HiveMQ): memory-safe, but much larger runtimes |
 | Out of the box | TLS, login and deny-by-default ACLs even with no config file; first-run development credentials so the quick start still works | Mosquitto 2.x is local-only by default but plain-text and anonymous; others vary |
 | Memory under attack | Every queue, buffer, session and store has a **byte budget** sized for a 256 MB device; exhaustion attacks are part of the test suite | Limits are usually counts (messages, connections) rather than bytes, and defaults are often sized for servers |
-| Size | One static binary of about 3 MB, TLS and tools included | from a few hundred KB (Mosquitto, plus OpenSSL) to hundreds of MB (JVM / BEAM brokers) |
+| Size | One static binary of about 4 MB, TLS, persistence and tools included | from a few hundred KB (Mosquitto, plus OpenSSL) to hundreds of MB (JVM / BEAM brokers) |
 | Supply chain | Releases signed with cosign (keyless), build provenance, SBOM, dependencies embedded in the binary | varies |
 | Devices | The same fuzzed MQTT code powers a `no_std` client for microcontrollers | broker and device clients usually come from different projects |
 
@@ -76,8 +80,8 @@ take the device down and where the code has to be memory-safe and auditable.
 
 - production maturity and a long security track record (Mosquitto has
   more than 15 years of deployment; Kestrel is a 0.x preview);
-- MQTT 3.1 / 3.1.1 clients, clustering, WebSockets, bridging to cloud
-  brokers, persistence across restarts, or plugins.
+- MQTT 3.1 / 3.1.1 clients, clustering, WebSockets (planned for 0.3),
+  bridging to cloud brokers (planned for 0.3), or plugins.
 
 ## Features
 
@@ -89,11 +93,15 @@ take the device down and where the code has to be memory-safe and auditable.
 | Access control lists on publish, subscribe and every delivery | ✅ |
 | Memory and DoS limits: connections, rates, login throttling, packet sizes, queues, topics | ✅ |
 | `kestrel` tool: broker, `pub`, `sub`, `health`, `admin`, shell completions | ✅ |
+| `kestrel bench`: built-in load generator (throughput, latency, memory) and a runner to compare with Mosquitto ([guide](docs/guide/benchmarking.md), [method](docs/benchmarks.md)) | ✅ (numbers pending) |
 | TOML configuration with validation, JSON logs, graceful shutdown, reload on SIGHUP | ✅ |
 | Packages: static binaries, Docker, `.deb`, crates.io; signed releases | ✅ |
-| `$SYS` status topics, metrics, admin commands | ⏳ planned (0.2) |
-| Embedded client SDK: board adapters, ESP32/STM32 examples, C API | ⏳ planned (0.2); the `no_std` Rust core ships now |
-| Persistence across restarts | ⏳ planned |
+| `$SYS` status topics and a Prometheus endpoint | ✅ |
+| Admin over MQTT: list or kick clients, manage users and ACL, reload, stats (`kestrel admin`) | ✅ |
+| Embedded client SDK: `embassy` adapter and examples for ESP32-S3, STM32H753 and STM32U575 ([sdk](sdk/README.md)) | 🧪 preview: builds, **not yet run on hardware** |
+| C API for firmware written in C | ⏳ planned |
+| Persistence across restarts: retained messages, sessions, queued QoS 1/2 messages and delayed Wills survive a restart or `kill -9` | ✅ |
+| MQTT over WebSockets, bridging to a cloud broker | ⏳ planned (0.3) |
 | MQTT ↔ DDS bridge | ⏳ planned |
 | MQTT 3.1 / 3.1.1 clients | ✖ not supported (MQTT 5 only; refused with a clear error) |
 
@@ -101,9 +109,9 @@ take the device down and where the code has to be memory-safe and auditable.
 
 | Channel | How |
 | --- | --- |
-| Debian / Ubuntu / Raspberry Pi OS | `sudo apt install ./kestrel_0.1.0-1_<arch>.deb` ([releases](https://github.com/mtilocca/kestrel-mqtt/releases); `amd64`, `arm64`, `armhf`) |
-| Any Linux | static binary: `kestrel-0.1.0-<target>.tar.gz` ([releases](https://github.com/mtilocca/kestrel-mqtt/releases); x86_64, aarch64, armv7) |
-| Docker | `docker pull ghcr.io/mtilocca/kestrel-mqtt:0.1.0` (amd64, arm64, arm/v7) |
+| Debian / Ubuntu / Raspberry Pi OS | `sudo apt install ./kestrel_0.2.0-1_<arch>.deb` ([releases](https://github.com/mtilocca/kestrel-mqtt/releases); `amd64`, `arm64`, `armhf`) |
+| Any Linux | static binary: `kestrel-0.2.0-<target>.tar.gz` ([releases](https://github.com/mtilocca/kestrel-mqtt/releases); x86_64, aarch64, armv7) |
+| Docker | `docker pull ghcr.io/mtilocca/kestrel-mqtt:0.2.0` (amd64, arm64, arm/v7) |
 | Rust toolchain (Linux, macOS) | `cargo install kestrel-mqtt` |
 | From source | `git clone https://github.com/mtilocca/kestrel-mqtt.git && cd kestrel-mqtt && cargo build --release -p kestrel-mqtt` (Rust 1.88+) |
 
@@ -199,8 +207,10 @@ Paho (C, Python, Java, Go…), MQTT.js, mosquitto, rumqttc.
 
 For **microcontroller firmware**, [`kestrel-client`](crates/kestrel-client)
 is a `no_std` MQTT 5 client core in Rust, built on the same fuzzed codec as
-the broker: a preview of the embedded SDK. Board adapters (ESP32, STM32),
-examples and a C API come next ([release plan](docs/12-release-plan.md)).
+the broker. It ships with an `embassy` adapter and examples for the ESP32-S3,
+STM32H753 and STM32U575 (see [sdk/](sdk/README.md)); these build, but have not
+been run on real boards yet, so treat them as a preview. A C API comes next
+([release plan](docs/12-release-plan.md)).
 
 ## Documentation
 

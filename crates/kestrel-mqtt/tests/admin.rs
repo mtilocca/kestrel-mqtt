@@ -1024,7 +1024,10 @@ fn prometheus_endpoint() {
     let (_, body) = response.split_once("\r\n\r\n").unwrap();
     assert!(body.contains("\nkestrel_clients_connected 1\n"), "{body}");
     assert!(body.contains("# TYPE kestrel_bytes_sent_total counter\n"));
-    assert_eq!(body.lines().filter(|l| !l.starts_with('#')).count(), 17);
+    // 16 counters and gauges + 5 persistence ones (ADR-084) + the build info.
+    assert_eq!(body.lines().filter(|l| !l.starts_with('#')).count(), 22);
+    assert!(body.contains("\nkestrel_persistence_enabled 1\n"), "{body}");
+    assert!(body.contains("# TYPE kestrel_persistence_errors_total counter\n"));
     assert!(get(b"GET /other HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
     assert!(get(b"PUT /metrics HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
     // An endless header is cut off at the size limit (431, or the reset that

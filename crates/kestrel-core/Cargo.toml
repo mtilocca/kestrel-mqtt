@@ -20,6 +20,8 @@ bytes = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
 # Phase 6 (Writer A): the ACL is swapped atomically on SIGHUP (ADR-059).
 arc-swap = { workspace = true }
+# One INFO line about what was restored from disk (ADR-084).
+tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros", "test-util"] }

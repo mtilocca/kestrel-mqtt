@@ -321,6 +321,25 @@ async fn execute(command: RemoteCommand) -> anyhow::Result<()> {
     }
 }
 
+/// The broker's statistics, for `kestrel bench`: connect with `security`
+/// (as `kestrel admin stats` would) and ask once.
+#[cfg(feature = "bench")]
+pub async fn fetch_stats(
+    host: &str,
+    port: u16,
+    security: &SecurityArgs,
+    timeout_secs: u64,
+) -> anyhow::Result<Stats> {
+    let remote = RemoteArgs {
+        host: host.to_owned(),
+        port: Some(port),
+        own_id: None,
+        timeout: timeout_secs,
+        security: security.clone(),
+    };
+    query(&remote, command::STATS).await
+}
+
 /// Commands without parameters send `{}`.
 #[derive(Serialize)]
 struct NoParams {}

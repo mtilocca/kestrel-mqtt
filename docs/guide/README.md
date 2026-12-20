@@ -6,6 +6,7 @@
 | [Configuration](configuration.md) | the config file, environment variables, access control, reloading, memory |
 | [Security](security.md) | your own certificates, users, ACLs, client certificates, verifying downloads |
 | [Deployment](deployment.md) | `.deb` and systemd, static binary, Docker, sizing, upgrades |
+| [Benchmarking](benchmarking.md) | `kestrel bench`: measure throughput, latency and memory, compare with Mosquitto |
 
 Reference: every setting is documented in
 [`dist/kestrel.toml`](../../dist/kestrel.toml); every command has `--help`

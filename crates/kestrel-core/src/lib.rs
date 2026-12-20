@@ -43,6 +43,7 @@ pub mod acl;
 pub mod admin;
 pub mod auth;
 pub mod outbox;
+pub mod persist;
 pub mod retained;
 pub mod router;
 pub mod session;
@@ -54,10 +55,11 @@ pub use acl::{Acl, AclError, AclRules, Permission, Role, Rule, SharedAcl, UserRo
 pub use admin::{ClientSummary, ListPage, SessionSummary, is_broker_topic};
 pub use auth::{Action, AllowAll, AuthMethod, Authorizer, Principal};
 pub use outbox::{Full, OutboxLimits, OutboxReceiver};
+pub use persist::{PersistSink, PersistStats, Persistence, PersistenceSlot};
 pub use retained::{MemoryRetainedStore, RetainOutcome, RetainedStore};
 pub use router::{
     ConnectError, RouterClosed, RouterConfig, RouterHandle, spawn_router,
-    spawn_router_with_authorizer,
+    spawn_router_with_authorizer, spawn_router_with_persistence,
 };
 pub use session::{MemorySessionStore, SessionStore, StoredSession};
 pub use stats::RouterStats;

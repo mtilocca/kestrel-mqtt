@@ -4,7 +4,7 @@
 # image and architecture; by hand:
 #
 #   docker run --rm -v "$PWD/target/debian:/debs:ro" -v "$PWD/scripts:/s:ro" \
-#     --platform linux/arm64 debian:12 sh /s/deb-install-test.sh /debs/kestrel_0.1.0-1_arm64.deb
+#     --platform linux/arm64 debian:12 sh /s/deb-install-test.sh /debs/kestrel_0.2.0-1_arm64.deb
 #
 # Installs the package, checks what it installed, runs the broker with a
 # scratch state directory, checks it answers (`kestrel health --insecure`),

@@ -35,7 +35,7 @@ pub const PLAIN_PORT: u16 = 1883;
 
 /// TLS and credential flags, shared by `pub`, `sub` and `health`.
 /// `Debug` (below) hides the password.
-#[derive(Args, Default)]
+#[derive(Args, Clone, Default)]
 pub struct SecurityArgs {
     /// Plain TCP instead of TLS (default port then 1883). Only for a
     /// broker's explicitly insecure `[listener.plain]`: everything,
@@ -365,7 +365,7 @@ impl TlsArgs {
 }
 
 /// `localhost`, `127.0.0.1`, `::1` and the rest of 127.0.0.0/8.
-fn is_loopback(host: &str) -> bool {
+pub fn is_loopback(host: &str) -> bool {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     bare.eq_ignore_ascii_case("localhost")
         || bare
@@ -628,6 +628,16 @@ pub fn run_async(name: &str, task: impl Future<Output = anyhow::Result<()>>) -> 
             return ExitCode::from(1);
         }
     };
+    run_on(&runtime, name, task)
+}
+
+/// Like [`run_async`] on a runtime the caller built (`kestrel bench` wants
+/// several worker threads).
+pub fn run_on(
+    runtime: &tokio::runtime::Runtime,
+    name: &str,
+    task: impl Future<Output = anyhow::Result<()>>,
+) -> ExitCode {
     match runtime.block_on(task) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

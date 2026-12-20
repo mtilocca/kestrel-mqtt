@@ -51,7 +51,7 @@ pub use options::{ClientOptions, LastWill};
 #[cfg(feature = "tokio")]
 pub use tls::{Transport, insecure_tls_config, tls_config};
 #[cfg(feature = "tokio")]
-pub use tokio_adapter::{AsyncClient, Messages};
+pub use tokio_adapter::{AsyncClient, Messages, PendingPublish};
 
 // The types an application needs from the codec, re-exported so firmware
 // depends on one crate.

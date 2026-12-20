@@ -137,7 +137,7 @@ def monitoring_and_admin(broker: SecureBroker, viewer: Client) -> None:
         return {m.topic.removeprefix("$SYS/kestrel/"): m.payload for m in ops.messages
                 if m.topic.startswith("$SYS/")}
 
-    ops.wait(lambda: len(sys_values()) >= 17, 5, "the retained $SYS values")
+    ops.wait(lambda: len(sys_values()) >= 22, 5, "the retained $SYS values")
     values = sys_values()
     check("$SYS: an admin reads the statistics (retained)",
           values["clients/maximum"] == b"200" and values["version"].count(b".") == 2,
@@ -389,6 +389,28 @@ def main() -> int:
 
     dash.disconnect()
     controller.disconnect()
+
+    print("== restart: retained state and the dashboard's session survive (persistence)")
+    code = broker.stop()
+    check("broker exits 0 on SIGTERM before the restart", code == 0, f"exit {code}")
+    broker.start()
+    check("restart logged what it loaded", "persistence: on" in broker.log())
+    reader = client(broker, "operator")
+    reader.connect()
+    reader.subscribe("plant/+/status", 1)
+    time.sleep(1.0)
+    states = {m.topic: m.payload for m in reader.messages}
+    stopped = sum(1 for s in range(SENSORS) if states.get(f"plant/sensor-{s}/status") == b"stopped")
+    check("retained sensor status survived the restart", stopped == SENSORS, f"{stopped}/{SENSORS}")
+    check("retained actuator status survived the restart",
+          all(f"plant/actuator-{a}/status" in states for a in range(ACTUATORS)),
+          f"{sorted(states)}")
+    reader.disconnect()
+    dash = client(broker, "dashboard", clean_start=False, session_expiry=600)
+    present, _ = dash.connect()
+    check("the dashboard's session survived the restart", present is True)
+    dash.disconnect()
+
     # Last, because a failed login puts this address into backoff.
     wrong = Client(port, "sensor-0-again", username="sensor-0", password="guess",
                    ca_file=broker.ca_file)

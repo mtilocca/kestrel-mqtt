@@ -2091,6 +2091,238 @@ mark as *Superseded* instead.
   principal given by the broker, not by CONNECT). The WebSocket work makes
   the session transport generic over the stream type; the bridge reuses it.
 
+### ADR-086 — Persistence: how it is built (completes ADR-084)
+- **Decision:**
+  - **Crates.** [`redb`](https://crates.io/crates/redb) 5 (pure safe-API Rust,
+    one dependency: `libc`) and [`postcard`](https://crates.io/crates/postcard)
+    1.x for the records (a compact serde binary format; with
+    `default-features = false` it pulls only `cobs` and `serde`, both already
+    in the tree or tiny). Alternatives for the records: `bincode` (no longer
+    maintained), `ciborium`/`serde_json` (bigger, slower, text or
+    self-describing overhead we don't need). Both pass `cargo deny`
+    (licenses MIT/Apache-2.0). Cargo feature `persistence` in `kestrel-broker`
+    (the redb code, `persistence.rs`) and `kestrel-mqtt` (default on).
+    `kestrel-core` has no disk code and no new feature: it only has the data
+    types and one trait (`persist.rs`), so the library crates build and test
+    without the feature, and the `no_std` crates are untouched.
+  - **Cost: +566 KiB** in the stripped release binary (aarch64 macOS, opt-level
+    `s`, fat LTO: 3,225,248 → 3,805,376 bytes). That is more than the 400 KB
+    ADR-084 asked to report (redb, postcard, the record
+    conversions and the router's persistence code together; the split was not
+    measured). Embedded builds that never
+    restart can drop the feature (`--no-default-features`).
+  - **Seam.** The router keeps its `MemorySessionStore` and retained store.
+    `MemorySessionStore::tracking()` records which client ids were handed out
+    with `get_mut`/`insert`/`remove` since the last flush (over-marking is
+    harmless: a flush checks what the session is *now*), and which ids the
+    file already has, so a session that stops being persistent is deleted
+    from the file. Retained topics are marked in `publish`. A delayed Will is
+    part of its session's record (a Will with a delay always has a session:
+    its delay is capped by the session expiry), so marking the session marks
+    the Will.
+  - **Flush.** `persist_arm` (after every command) plans a flush
+    `flush_interval` after the first change; `tick` then builds a `Batch` of
+    owned copies (messages are `Arc`s, so a copy is a pointer) and hands it
+    to the writer thread with `submit`, **never waiting**. If the thread is
+    still writing the previous batch (`ready()` is false) the router keeps
+    collecting: the dirty sets merge, memory stays bounded by the budgets,
+    and it tries again after 20 ms at the earliest. `sync = "every-write"` is
+    `flush_interval = 0` (a flush after every command; changes arriving while
+    a commit runs coalesce into the next one).
+  - **Writer thread.** Serialises on its own thread, merges into a `pending`
+    map (a newer change to a key replaces an older one), and writes it all in
+    one redb transaction. A failed write keeps `pending` for the next try
+    (one ERROR, then silence until it works again; `errors_total` counts
+    every failure). At `max_bytes` (the file's length) puts are dropped and
+    counted, deletes still go through. `sync = "never"` uses redb's
+    non-durable commits, but redb keeps those only in memory until a durable
+    one follows, so a durable commit is forced at least once a minute (a
+    deviation from "the OS decides": memory must stay bounded); `interval`
+    and `every-write` commit durably every time.
+  - **File.** `meta` (`format`, `saved_at`), `retained` (topic → record),
+    `sessions` (client id → record), records in postcard. `format` is 1; a
+    larger number is refused (`OpenError::Newer`, the file is not touched,
+    whatever `on_corrupt` says). Any change to a record struct needs a new
+    format number and a reader for the old one. The file is created `0600`
+    (an existing one is tightened), its directory `0700` if we create it.
+    redb is opened with `check_integrity_on_open`: it reads the whole file
+    once, so a damaged page is an error at start, not a panic later (our
+    release profile aborts on panic). redb's cache is 4 MiB (default 1 GiB).
+  - **Time.** Everything stored is wall-clock unix seconds. Message expiry
+    is stored as an absolute deadline, a delayed Will as `due_at`, a session
+    as `expires_at` when it is offline and as `saved_at + expiry` when it
+    was online at the last save. At start, `now = max(clock, saved_at)` where
+    `saved_at` is the clock of the newest batch. If the clock is earlier than
+    `saved_at` (no battery clock, boot in 1970) the downtime counts as zero
+    and one WARN says so. Known limit: a clock that jumps *forward* by years
+    after records were written (NTP after a 1970 boot) expires records whose
+    deadlines were computed from the wrong clock.
+  - **Restore** (`RouterState::enable_persistence`, called when the router is
+    spawned, so before any accept loop): retained messages newest first
+    (refused ones are counted as dropped); sessions newest first under
+    `max_persistent_sessions`, the subscription limits and budgets of a
+    normal SUBSCRIBE, the queue through the same `store_state` a disconnect
+    uses (budgets charged, queue capped, order kept). Every restored session
+    is offline: its expiry and Will are timers again. Records the file has
+    that were not restored (expired, refused, owner removed) are deleted at
+    the first flush. Owner check: a session whose password user is no longer
+    in the password file is removed (ADR-083); a certificate or anonymous
+    owner is kept (ACLs still apply to every delivery).
+  - **Shutdown.** After every connection has handed its state back (or the
+    grace period ended), `serve_listeners` asks the router for
+    `persist_finish`: one last batch, written durably, waited for (15 s at
+    most). A second signal (exit 130) skips it, like it skips everything.
+  - **What a crash loses.** A *connected* client's in-flight and outbox
+    messages live in its connection task, not in the session: a `kill -9`
+    loses what was on the wire to it; once it disconnects its state is
+    stored. Offline persistent sessions, queued messages, retained messages
+    and pending Wills lose at most one flush interval.
+  - **Startup failures.** Newer format, file in use (another broker on the
+    state directory) and `on_corrupt = "fail"` stop the start (exit 1). A
+    corrupt file (not a redb file, damaged pages) is renamed
+    `kestrel.redb.corrupt-<unix time>`. An I/O error (permissions, read-only
+    disk) logs an ERROR and the broker runs without persistence
+    (`persistence/enabled` = 0).
+  - **Not stored** (as ADR-084): QoS 0, expiry-0 sessions, statistics,
+    throttling, connections, `$SYS`. Bridge buffers (ADR-085) are memory only.
+- **Consequences:** the default memory summary grows by the 4 MiB cache
+  (about 206 MiB; `MemoryMax=220M` in the unit still fits). `$SYS` has 22
+  topics. `sync = "never"` or a long `flush_interval` is the answer for SD
+  cards; the guide says so.
+
+### ADR-090 — `kestrel bench`: a built-in load generator, with its own histogram
+- **Context:** the 0.2.0 announcement needs numbers people can reproduce and
+  compare with Mosquitto (milestone M3). A tool inside the binary means a user
+  needs nothing else, and the same generator measures any MQTT 5 broker.
+- **Decision:**
+  - `kestrel bench` lives in `crates/kestrel-mqtt/src/cmd/bench/` behind the
+    Cargo feature `bench` (on by default; `--no-default-features` strips it).
+    It uses the normal client library and the same connection flags as
+    `pub`/`sub` (TLS, `--cafile`, credentials).
+  - **Histogram:** our own, about 120 lines (`bench/hist.rs`): values in
+    nanoseconds, 128 buckets per doubling, so any percentile is within 0.8 %
+    of the truth, in a fixed 58 KiB, no allocation while recording. The
+    `hdrhistogram` crate was not used: it would be a new dependency (plus its
+    `num-traits` and, with default features, `flate2`/`base64`) for something
+    we can state and test in one page, and `cargo deny` is a hard gate.
+  - **Client API:** `AsyncClient::publish_start` returns before the
+    acknowledgement (`PendingPublish::wait` collects it later), so one task
+    can keep a window of QoS 1/2 messages in flight, in order. Without it a
+    generator needs a task per in-flight message, and message order would
+    depend on the task scheduler.
+  - **Cost of the generator:** payloads are built from a preallocated filler
+    (one allocation and one copy per message; the client's `TopicName` is
+    cloned per message too). That is not zero-allocation, so the tool reports
+    its own CPU use in every result and warns when it is probably the limit.
+- **Alternatives:** wrapping `mqtt-bench`/`emqtt-bench` (extra tools to install,
+  no QoS-2/TLS parity with our flags); `hdrhistogram` (see above).
+- **Consequences:** results carry `schema: "kestrel-bench/1"`; field names are
+  a contract for the scripts and docs.
+
+### ADR-091 — How `kestrel bench` measures: clock, window, load model
+- **Context:** published numbers must be honest. The usual ways a load test
+  flatters a broker are: latency measured from when the generator got round to
+  sending (coordinated omission), warm-up included in the average, loss
+  hidden by retrying, or a generator that is the real bottleneck.
+- **Decision:**
+  - **One clock.** Publishers and subscribers run in one process; every
+    payload carries its send time in nanoseconds on a single monotonic clock
+    (`std::time::Instant`), so latency is receive time minus that, with no
+    clock synchronisation. Latency against a broker that is not on this
+    machine is refused unless `--no-latency` (the tool does not claim to
+    measure networks).
+  - **Measured window.** A message counts if it was *sent* inside the window
+    (after `--warmup`), wherever it arrives; a drain period (`--drain`, ends
+    early after 500 ms of silence) lets late messages land before counting
+    loss.
+  - **Open loop with `--rate`:** the stamped time is the time the message was
+    *due*. A broker that falls behind makes latency grow instead of making
+    the generator quietly send less (no coordinated omission); the report
+    warns if less than 95 % of the requested messages were sent.
+  - **Closed loop without `--rate`:** publishers send as fast as the in-flight
+    window (`--window`, 32) allows. For QoS 1/2 they additionally pause while
+    more than `--outstanding` (500) messages are undelivered to the slowest
+    subscriber (`bench/` flow control from the subscribers' counters).
+    Without it a fast publisher overruns a slow subscriber's outbox and
+    Kestrel (correctly) disconnects that subscriber with `QuotaExceeded`: a
+    valid result, but not a throughput measurement. For QoS 0 there is no such
+    limit: loss under overload is the result. Latency in a closed loop is
+    queueing under full load (about outstanding / throughput); the matrix
+    therefore also has a paced run for latency at a realistic load.
+  - **Counts:** sent, acknowledged (QoS 1/2), refused, expected deliveries
+    (sent x copies), received, lost (expected minus received), duplicates
+    (the same sequence number twice in a row from one publisher), out of order
+    (a lower sequence number than one already seen from that publisher).
+    Non-adjacent duplicates are only visible as received > expected.
+  - **Refused connections** stop the run with "the broker refused or dropped
+    N of M connections: raise `max_connections_per_ip` / ...", and exit 1,
+    instead of reporting numbers for fewer clients than asked for.
+  - **Broker side:** with `--broker-pid` the tool samples CPU (from
+    `/proc/<pid>/stat`, or `ps` on macOS) and RSS once a second.
+    `kestrel admin stats` is read before and after when the credentials
+    given work; otherwise the run says so and goes on.
+- **Consequences:** sequence numbers are 32-bit per publisher (4 billion
+  messages); the generator needs about as much CPU as the broker, so on a
+  4-core board both compete: the docs say so and `--pin` in the runner
+  separates them.
+
+### ADR-092 — The benchmark matrix and runner (`scripts/bench/run-matrix.sh`)
+- **Context:** the user runs the benchmark on a Linux board with 16 GB RAM and
+  caps the broker's memory to 256 MB and 512 MB to behave like a gateway.
+- **Decision:**
+  - **Matrix:** transport {plain TCP, TLS} x QoS {0, 1} x payload {64 B,
+    1 KiB} x scenario {fanout 2 publishers to 8 subscribers, fanin 8
+    publishers to 1 subscriber, pair 4 + 4}, plus per transport one paced
+    latency run (4 pairs, 500 msg/s each, QoS 1, 64 B) and one connection run
+    (1000 CONNECT + SUBSCRIBE; connection rate and memory per connection),
+    for each cap {256M, 512M} and each broker. 112 runs of 15 s measured + 3 s
+    warm-up: about 40 minutes. QoS 2 is left out (it is the same path with
+    one more round trip) and `--quick` runs a 4-minute subset.
+  - **Memory cap:** `systemd-run --user --scope -p MemoryMax=<cap> -p
+    MemorySwapMax=0` (no root, cgroup v2), else `docker run --memory`, else no
+    cap with a loud message. The runner reads the limit actually applied from
+    the cgroup (`memory.max`) and writes it to `caps.txt`, because
+    `systemd-run --user` silently depends on the memory controller being
+    delegated to the user manager. A broker killed by the cap is recorded
+    ("BROKER DIED"), restarted, and the matrix goes on.
+  - **Safety:** a scratch directory (`mktemp -d`), `KESTREL_STATE_DIR` set for
+    every Kestrel process, no sudo, refuses busy ports (41883 and 46883,
+    never 1883/8883), kills what it started on exit or Ctrl-C.
+  - **Output:** `results/<date>-<host>/` with `env.txt` (uname, lscpu, free,
+    versions, governor), one JSON per run, `results.csv`, `summary.md`,
+    `caps.txt`, `failed-runs.txt`. The summary is built with `awk`, so the
+    board needs neither Python nor `jq`.
+  - Plain `bash` 3.2-compatible (macOS and Linux), checked with `shellcheck`.
+- **Consequences:** the numbers describe loopback on one machine with the
+  generator and the broker sharing CPUs (`--pin` splits them with `taskset`).
+
+### ADR-093 — Fairness rules for the Mosquitto comparison
+- **Decision:** Mosquitto (2.x, MQTT 5) runs the same matrix, on the same
+  machine, in the same cap, with `scripts/bench/mosquitto-bench.conf`:
+  - same ports and listeners, same certificate and key for TLS (a generated
+    ECDSA P-256 pair; both brokers negotiate whatever TLS 1.2/1.3 suite their
+    library prefers);
+  - anonymous clients on both (password hashing would measure Argon2 against
+    Mosquitto's PBKDF2 at connect time, which is a different question), no
+    persistence on both (`persistence false`; Kestrel `[persistence] enabled =
+    false`, switchable with `--kestrel-persistence on`);
+  - the same per-client limits where Mosquitto has an equivalent:
+    `max_inflight_messages 32` = `max_outbound_inflight`, queue 1000 messages
+    / 1 MiB, packet size 256 KiB, 2000 connections;
+  - logging at warnings only.
+  Differences that remain and are printed in `docs/benchmarks.md`: Kestrel
+  checks an ACL rule on every publish, subscribe and delivery (anonymous
+  clients get one role for `bench/#`) and Mosquitto has none; Kestrel has
+  per-IP connection and rate limits (raised in the benchmark config, Mosquitto
+  has none); Kestrel enforces byte budgets for queues and in-flight data
+  (Mosquitto has message and byte counts per client only); QoS 0 under
+  overload: Kestrel drops, Mosquitto buffers (so it shows no loss but
+  latency in seconds); Kestrel also publishes `$SYS` every 10 s, like
+  Mosquitto's `sys_interval`.
+- **Consequences:** the comparison is "defaults of a secure gateway broker vs.
+  Mosquitto with its checks off", which favours Mosquitto where checks cost
+  time; that is stated next to the numbers rather than hidden by tuning.
+
 ---
 
 ## Open questions (to answer when we reach the phase)

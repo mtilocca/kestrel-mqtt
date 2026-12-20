@@ -651,7 +651,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kestrel-broker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "embassy-futures",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-codec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "kestrel-topic",
@@ -698,13 +698,14 @@ dependencies = [
 
 [[package]]
 name = "kestrel-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "bytes",
  "kestrel-codec",
  "kestrel-topic",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -728,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -745,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-topic"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "lazy_static"

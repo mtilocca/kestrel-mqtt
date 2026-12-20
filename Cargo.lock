@@ -207,6 +207,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -362,6 +371,18 @@ dependencies = [
 
 [[package]]
 name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+
+[[package]]
+name = "embedded-io"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
@@ -372,7 +393,7 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c900a1c087f1f7d17cdc84a1290df91521cd90933efa76d68e568385d889f2f4"
 dependencies = [
- "embedded-io",
+ "embedded-io 0.7.1",
  "embedded-io-async",
  "tokio",
 ]
@@ -383,7 +404,7 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2564b9f813c544241430e147d8bc454815ef9ac998878d30cc3055449f7fd4c0"
 dependencies = [
- "embedded-io",
+ "embedded-io 0.7.1",
 ]
 
 [[package]]
@@ -544,7 +565,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kestrel-broker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -555,7 +576,9 @@ dependencies = [
  "kestrel-core",
  "kestrel-session",
  "kestrel-topic",
+ "postcard",
  "rcgen",
+ "redb",
  "rustls",
  "rustls-pki-types",
  "secrecy",
@@ -573,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "embassy-futures",
@@ -595,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-codec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "kestrel-topic",
@@ -605,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -613,11 +636,12 @@ dependencies = [
  "kestrel-topic",
  "proptest",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "kestrel-mqtt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -632,6 +656,7 @@ dependencies = [
  "kestrel-session",
  "kestrel-topic",
  "rcgen",
+ "redb",
  "secrecy",
  "serde",
  "serde_json",
@@ -647,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -664,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-topic"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
 ]
@@ -827,6 +852,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
+]
+
+[[package]]
 name = "powerfmt"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -955,6 +992,15 @@ dependencies = [
  "time",
  "x509-parser",
  "yasna",
+]
+
+[[package]]
+name = "redb"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

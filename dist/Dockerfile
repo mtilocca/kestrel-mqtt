@@ -14,6 +14,8 @@
 #   docker cp <container>:/var/lib/kestrel/dev-ca.pem .
 #   docker cp <container>:/var/lib/kestrel/admin-password .
 #   mosquitto_sub -h localhost -p 8883 --cafile dev-ca.pem -u admin -P "$(cat admin-password)" -t '#'
+# The same volume holds kestrel.redb (ADR-084): retained messages, sessions and
+# queued messages survive `docker restart` and image upgrades.
 # Production: mount a config at /etc/kestrel/kestrel.toml with
 # tls.cert_file / tls.key_file and auth.password_file (and your [acl]).
 #

@@ -1,9 +1,10 @@
 //! Router counters, readable from any task (for tests now, `$SYS` in Phase 7).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::outbox::Budget;
+use crate::persist::PersistStats;
 
 /// What the router has done so far. Get it with [`crate::RouterHandle::stats`].
 ///
@@ -31,6 +32,8 @@ pub struct RouterStats {
     retained_count: AtomicU64,
     retained_bytes: AtomicU64,
     subscription_bytes: AtomicU64,
+    /// The persistence counters, set once when persistence starts (ADR-084).
+    persist: OnceLock<Arc<PersistStats>>,
     pub(crate) budget: Arc<Budget>,
     /// Broker-wide budget for session queues (ADR-031).
     pub(crate) session_budget: Arc<Budget>,
@@ -63,9 +66,20 @@ impl RouterStats {
             retained_count: AtomicU64::new(0),
             retained_bytes: AtomicU64::new(0),
             subscription_bytes: AtomicU64::new(0),
+            persist: OnceLock::new(),
             budget: Budget::new(outbox_budget_bytes),
             session_budget: Budget::new(session_budget),
         }
+    }
+
+    /// The persistence counters; `None` when nothing is written to disk.
+    #[must_use]
+    pub fn persistence(&self) -> Option<&PersistStats> {
+        self.persist.get().map(AsRef::as_ref)
+    }
+
+    pub(crate) fn set_persist(&self, stats: Arc<PersistStats>) {
+        let _ = self.persist.set(stats);
     }
 
     /// Deliveries queued into an outbox.

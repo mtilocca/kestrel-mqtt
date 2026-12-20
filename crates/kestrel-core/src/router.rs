@@ -200,6 +200,8 @@ pub(crate) enum RouterCmd {
         forget_sessions: bool,
         reply: oneshot::Sender<usize>,
     },
+    /// Shutdown: write everything not yet written, then answer.
+    PersistFinish { reply: oneshot::Sender<()> },
 }
 
 /// How a connection talks to the router. Cheap to clone (one per connection).
@@ -442,6 +444,15 @@ impl RouterHandle {
         rx.await.map_err(|_| RouterClosed)
     }
 
+    /// Writes every change not yet on disk and waits until it is (graceful
+    /// shutdown, ADR-084). Does nothing when persistence is off. Afterwards
+    /// the router keeps serving from memory only.
+    pub async fn persist_finish(&self) -> Result<(), RouterClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(RouterCmd::PersistFinish { reply }).await?;
+        rx.await.map_err(|_| RouterClosed)
+    }
+
     /// Bytes of PUBLISH messages handed to the router and not processed yet.
     #[must_use]
     pub fn in_flight_bytes(&self) -> usize {
@@ -481,12 +492,34 @@ pub fn spawn_router_with_authorizer(
     config: RouterConfig,
     authorizer: Arc<dyn crate::Authorizer>,
 ) -> (RouterHandle, JoinHandle<()>) {
+    spawn_router_with_persistence(config, authorizer, None)
+}
+
+/// Like [`spawn_router_with_authorizer`], with what was loaded from disk and
+/// the writer for the changes (ADR-084). The stored sessions and retained
+/// messages are in place before this returns, so before any client can
+/// connect.
+#[must_use]
+pub fn spawn_router_with_persistence(
+    config: RouterConfig,
+    authorizer: Arc<dyn crate::Authorizer>,
+    persistence: Option<crate::persist::Persistence>,
+) -> (RouterHandle, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(config.command_capacity.max(1));
     let counters = Arc::new(RouterStats::with_session_budget(
         config.outbox_budget_bytes,
         config.session_queue_budget_bytes,
     ));
-    let router_state = RouterState::new(config, Arc::clone(&counters), authorizer);
+    let mut router_state = RouterState::new(config, Arc::clone(&counters), authorizer);
+    if let Some(persistence) = persistence {
+        let report = router_state.enable_persistence(persistence, Instant::now());
+        tracing::info!(
+            retained = report.retained,
+            sessions = report.sessions,
+            dropped = report.dropped,
+            "restored from disk"
+        );
+    }
     let task = tokio::spawn(run(router_state, rx));
     let in_flight_max = u32::try_from(
         config
@@ -528,7 +561,11 @@ async fn run(mut state: RouterState, mut rx: mpsc::Receiver<RouterCmd>) {
             () = next_event => state.tick(Instant::now()),
         }
         state.update_gauges();
+        state.persist_arm(Instant::now());
     }
+    // Every handle is gone (no graceful `persist_finish` came first, e.g. in
+    // tests): still write what is left.
+    state.persist_finish(Instant::now());
 }
 
 /// Applies one command. Replies use `oneshot::Sender::send`, which never
@@ -601,6 +638,10 @@ fn handle(state: &mut RouterState, cmd: RouterCmd) {
             reply,
         } => {
             let _ = reply.send(state.kick_user(&username, forget_sessions, Instant::now()));
+        }
+        RouterCmd::PersistFinish { reply } => {
+            state.persist_finish(Instant::now());
+            let _ = reply.send(());
         }
     }
 }

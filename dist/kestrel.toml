@@ -302,3 +302,33 @@
 # address can read the numbers, so keep it on loopback (or firewall it).
 # [metrics]
 # bind = "127.0.0.1:9883"
+
+[persistence]
+# Retained messages, persistent sessions (their subscriptions, queued QoS 1/2
+# messages and in-flight state) and pending delayed Wills are kept in one
+# file and survive a restart or a crash. QoS 0 messages, sessions with
+# Session Expiry 0, statistics and connections are never stored. The file
+# holds message payloads in clear text: it is mode 0600 in the state
+# directory; disk encryption is up to you.
+#enabled = true
+# The file. Default: kestrel.redb in the state directory (state_dir).
+# path = "/var/lib/kestrel/kestrel.redb"
+# How hard a write is pushed to the disk:
+#   "interval"    one commit per flush_interval; a crash or power cut loses at
+#                 most the last interval (default);
+#   "every-write" a commit after every change: safest, most flash wear;
+#   "never"       the operating system decides (a commit is still forced once
+#                 a minute and at shutdown): fastest, least wear. Use it, or a
+#                 longer flush_interval, on SD cards and eMMC.
+#sync = "interval"
+# How often changed data is written. 100ms..=1h. Several changes to the same
+# topic or session within one interval cost one write.
+#flush_interval = "1s"
+# The file takes no new changes beyond this size (counted in
+# $SYS/kestrel/persistence/dropped_total); the broker keeps working from
+# memory. 1MiB..=64GiB.
+#max_bytes = "64MiB"
+# A file that cannot be read: "move-aside" renames it to
+# kestrel.redb.corrupt-<unix time>, logs an ERROR and starts empty; "fail"
+# refuses to start. A file written by a NEWER Kestrel is always refused.
+#on_corrupt = "move-aside"

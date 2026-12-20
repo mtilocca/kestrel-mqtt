@@ -44,6 +44,8 @@ impl StatsSource {
         .into_iter()
         .chain(self.budgets.iter().map(|b| to_u64(b.used())))
         .fold(0, u64::saturating_add);
+        // Without persistence the counters don't exist: all zero.
+        let persist = router.persistence();
         Stats {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             uptime_seconds: self.started.elapsed().as_secs(),
@@ -68,6 +70,12 @@ impl StatsSource {
             retained_bytes: router.retained_bytes(),
             memory_rss_bytes: rss_bytes(),
             memory_budget_used_bytes: budget_used,
+            persistence_enabled: persist.map_or(0, |p| u64::from(p.enabled())),
+            persistence_errors_total: persist.map_or(0, kestrel_core::PersistStats::errors),
+            persistence_bytes: persist.map_or(0, kestrel_core::PersistStats::bytes),
+            persistence_last_flush_age_seconds: persist
+                .map_or(0, kestrel_core::PersistStats::last_flush_age_seconds),
+            persistence_dropped_total: persist.map_or(0, kestrel_core::PersistStats::dropped),
         }
     }
 }
@@ -149,7 +157,7 @@ mod tests {
             clients_connected: 3,
             ..Stats::default()
         });
-        assert_eq!(messages.len(), 17);
+        assert_eq!(messages.len(), 22);
         let payload = |topic: &str| {
             messages
                 .iter()

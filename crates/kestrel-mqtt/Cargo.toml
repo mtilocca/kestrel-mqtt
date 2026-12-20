@@ -15,6 +15,13 @@ readme = "../../README.md"
 workspace = true
 
 [features]
+# On by default in the binary: retained messages, sessions and queues survive
+# a restart (ADR-084). `--no-default-features` builds without redb.
+default = ["persistence", "bench"]
+persistence = ["kestrel-broker/persistence"]
+# `kestrel bench`, the load generator (ADR-090); on by default, strippable
+# with `--no-default-features` for the smallest binary.
+bench = []
 # The Prometheus endpoint (`[metrics] bind`, ADR-081); off by default.
 metrics = ["kestrel-broker/metrics"]
 
@@ -34,7 +41,7 @@ clap_complete.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 # `parse` + `serde`: read the config file; errors carry line/column spans.
 toml = { workspace = true, features = ["std", "parse", "serde"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "macros", "signal", "io-util", "io-std"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "macros", "signal", "io-util", "io-std", "sync"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true, features = ["std"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "ansi", "std", "json"] }
@@ -60,6 +67,8 @@ x509-parser = { workspace = true }
 # --- end Writer B ---
 
 [dev-dependencies]
+# tests/persistence.rs writes a file of a "newer format" with redb itself.
+redb = { workspace = true }
 # --- Writer B ---
 kestrel-topic.workspace = true
 serde_json.workspace = true

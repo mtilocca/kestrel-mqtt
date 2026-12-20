@@ -74,6 +74,19 @@ impl Messages {
     }
 }
 
+/// A publish handed to the driver by [`AsyncClient::publish_start`].
+#[derive(Debug)]
+pub struct PendingPublish {
+    rx: oneshot::Receiver<Result<ReasonCode, ClientError>>,
+}
+
+impl PendingPublish {
+    /// Waits for the outcome, as [`AsyncClient::publish`] would have.
+    pub async fn wait(self) -> Result<ReasonCode, ClientError> {
+        self.rx.await.unwrap_or(Err(ClientError::ConnectionClosed))
+    }
+}
+
 impl AsyncClient {
     /// Connects to `addr` over **plain TCP** and waits for CONNACK. Use
     /// [`connect_with`](Self::connect_with) and [`Transport::Tls`] for TLS.
@@ -192,6 +205,24 @@ impl AsyncClient {
     /// waits for never arrives, and both sides wait for each other.
     pub async fn publish(&self, message: OutgoingMessage) -> Result<ReasonCode, ClientError> {
         self.request(|reply| Command::Publish(message, reply)).await
+    }
+
+    /// Hands a publish to the driver and returns **without waiting for the
+    /// acknowledgement**: call [`PendingPublish::wait`] later (or drop it
+    /// for QoS 0). Messages are sent in the order of the calls, so one task
+    /// can keep a window of QoS 1/2 messages in flight, which is what a load
+    /// generator needs (`kestrel bench`). Waits only for room in the
+    /// driver's command queue (back-pressure).
+    pub async fn publish_start(
+        &self,
+        message: OutgoingMessage,
+    ) -> Result<PendingPublish, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Publish(message, reply))
+            .await
+            .map_err(|_| ClientError::ConnectionClosed)?;
+        Ok(PendingPublish { rx })
     }
 
     /// Subscribes; returns one reason code per subscription (granted QoS or

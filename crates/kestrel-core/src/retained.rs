@@ -66,6 +66,10 @@ pub trait RetainedStore: Send {
         f: &mut dyn FnMut(&Arc<Message>) -> bool,
     );
 
+    /// The retained message of exactly this topic, if any (the persistence
+    /// flush reads the current value of a changed topic, ADR-084).
+    fn get(&self, topic: &str) -> Option<Arc<Message>>;
+
     /// Number of retained messages.
     fn len(&self) -> usize;
 
@@ -214,6 +218,14 @@ impl MemoryRetainedStore {
 }
 
 impl RetainedStore for MemoryRetainedStore {
+    fn get(&self, topic: &str) -> Option<Arc<Message>> {
+        let mut node = &self.root;
+        for level in topic.split('/') {
+            node = node.child(level)?;
+        }
+        node.message.clone()
+    }
+
     fn set(&mut self, message: Arc<Message>) -> RetainOutcome {
         // Take the old message out first: replacing frees its slot and bytes.
         self.remove(&message.topic);

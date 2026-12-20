@@ -7,8 +7,8 @@ first ([security.md](security.md)).
 ## Debian, Ubuntu, Raspberry Pi OS (`.deb`)
 
 ```sh
-curl -LO https://github.com/mtilocca/kestrel-mqtt/releases/download/v0.1.0/kestrel_0.1.0-1_arm64.deb
-sudo apt install ./kestrel_0.1.0-1_arm64.deb
+curl -LO https://github.com/mtilocca/kestrel-mqtt/releases/download/v0.2.0/kestrel_0.2.0-1_arm64.deb
+sudo apt install ./kestrel_0.2.0-1_arm64.deb
 ```
 
 Pick `amd64`, `arm64` or `armhf` (`dpkg --print-architecture` tells you).
@@ -44,8 +44,8 @@ you've configured it (and even then, the default is loopback only).
 On any Linux with systemd (Yocto, Buildroot, Alpine with OpenRC differs):
 
 ```sh
-tar xzf kestrel-0.1.0-aarch64-unknown-linux-musl.tar.gz
-cd kestrel-0.1.0-aarch64-unknown-linux-musl
+tar xzf kestrel-0.2.0-aarch64-unknown-linux-musl.tar.gz
+cd kestrel-0.2.0-aarch64-unknown-linux-musl
 sudo install -m 0755 kestrel /usr/bin/kestrel
 sudo install -d -m 0755 /etc/kestrel
 sudo install -m 0644 kestrel.toml /etc/kestrel/kestrel.toml
@@ -59,8 +59,10 @@ sudo systemctl enable --now kestrel
 `systemd-sysusers` creates the `kestrel` user from the sysusers file. The
 unit runs Kestrel as `kestrel` with a read-only system, no privileges,
 no access to home directories, a private `/tmp`, a memory cap, and
-`StateDirectory=kestrel` (`/var/lib/kestrel`). A key or password file must
-be `0600` owned by `kestrel`, or `0640` owned by `root:kestrel`.
+`StateDirectory=kestrel` (`/var/lib/kestrel`), the one writable place: the
+persistence file `kestrel.redb` lives there (back it up by stopping the
+broker and copying the file). A key or password file must be `0600` owned by
+`kestrel`, or `0640` owned by `root:kestrel`.
 
 ## Docker
 
@@ -68,11 +70,16 @@ be `0600` owned by `kestrel`, or `0640` owned by `root:kestrel`.
 docker run -d --name kestrel \
   -p 127.0.0.1:8883:8883 \
   -v kestrel-state:/var/lib/kestrel \
-  ghcr.io/mtilocca/kestrel-mqtt:0.1.0
+  ghcr.io/mtilocca/kestrel-mqtt:0.2.0
 ```
 
 - The image is a few MB (`scratch` base, static binary, non-root user 10001)
   for `linux/amd64`, `linux/arm64` and `linux/arm/v7`.
+- The `kestrel-state` volume keeps **everything that must survive**: the
+  development credentials and `kestrel.redb` (retained messages, sessions,
+  queued messages). Without the volume, `docker rm` loses them. If you use
+  an SD card or eMMC, see the wear advice under
+  [persistence](configuration.md#persistence).
 - Without your own certificate it uses development credentials in the
   volume; read the admin password with
   `docker run --rm -v kestrel-state:/s busybox cat /s/admin-password`.
@@ -83,7 +90,7 @@ docker run -d --name kestrel \
 docker run -d --name kestrel -p 8883:8883 \
   -v kestrel-state:/var/lib/kestrel \
   -v /etc/kestrel:/etc/kestrel:ro \
-  ghcr.io/mtilocca/kestrel-mqtt:0.1.0 broker --config /etc/kestrel/kestrel.toml
+  ghcr.io/mtilocca/kestrel-mqtt:0.2.0 broker --config /etc/kestrel/kestrel.toml
 ```
 
 - Behind Docker's port publishing all clients may appear to come from one
@@ -115,5 +122,9 @@ subscription_budget = "16MiB"
 
 Install the new package or binary and restart. Release notes list any
 configuration change; while the version is `0.x`, read them before
-upgrading. Sessions and retained messages are kept in memory, so a restart
-drops them (persistence is planned).
+upgrading. Retained messages, persistent sessions (with their queued QoS 1/2
+messages) and delayed Wills are stored in `kestrel.redb` in the state
+directory and are still there after the restart (see
+[persistence](configuration.md#persistence)). A package upgrade keeps
+`/var/lib/kestrel`; a newer Kestrel reads the older file, but an older one
+refuses a file written by a newer one (it never guesses).

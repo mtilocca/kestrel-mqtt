@@ -40,6 +40,9 @@ enum Command {
     Completions(cmd::completions::CompletionsArgs),
     /// Administration: the password file, and a running broker.
     Admin(cmd::admin::AdminArgs),
+    /// Measure a broker: throughput, latency, connections, memory.
+    #[cfg(feature = "bench")]
+    Bench(cmd::bench::BenchArgs),
 }
 
 fn main() -> ExitCode {
@@ -51,5 +54,7 @@ fn main() -> ExitCode {
         Command::Health(args) => cmd::health::run(args),
         Command::Completions(args) => cmd::completions::run(args),
         Command::Admin(args) => cmd::admin::run(args),
+        #[cfg(feature = "bench")]
+        Command::Bench(args) => cmd::bench::run(args),
     }
 }

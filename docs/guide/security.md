@@ -138,7 +138,23 @@ a device can only connect with the client id written in its certificate.
 | `auth.allow_insecure_anonymous = true` | tests; give anonymous clients a narrow role in `acl.anonymous_roles` |
 | `tls.allow_insecure_dev_credentials = true` | the development certificate on a non-loopback address (the Docker image does this so `docker run` works; use your own certificate in production) |
 
-Each one logs a warning at every start.
+Each one logs a warning at every start. (`persistence.enabled = false` is
+not insecure, but it makes the broker forget everything at a restart; it
+logs a warning too.)
+
+## 6. Data on disk
+
+With [persistence](configuration.md#persistence) on (the default), the state
+directory holds `kestrel.redb`: **retained messages, queued messages and
+Will messages in clear text**, plus session owners and subscriptions. Its
+protection is the file system: the file is created `0600` and the state
+directory `0700` (owned by the `kestrel` user under systemd, `0700` for user
+10001 in the Docker image); the broker tightens the mode of an existing file
+at every start. It is **not encrypted**: use full-disk encryption (LUKS,
+dm-crypt, an encrypted volume) if someone may get hold of the device or its
+backups. Passwords are never in it (only the password file has them, hashed).
+If payloads are too sensitive for any disk, set `persistence.enabled = false`
+(nothing survives a restart then) or put `state_dir` on a `tmpfs`.
 
 ## Verifying a download
 
@@ -166,13 +182,13 @@ sha256sum --ignore-missing -c SHA256SUMS
 Or, with the GitHub CLI, check one file's build provenance:
 
 ```sh
-gh attestation verify kestrel_0.1.0-1_arm64.deb --repo mtilocca/kestrel-mqtt
+gh attestation verify kestrel_0.2.0-1_arm64.deb --repo mtilocca/kestrel-mqtt
 ```
 
 And the Docker image:
 
 ```sh
-cosign verify ghcr.io/mtilocca/kestrel-mqtt:0.1.0 \
+cosign verify ghcr.io/mtilocca/kestrel-mqtt:0.2.0 \
   --certificate-identity-regexp '^https://github\.com/mtilocca/kestrel-mqtt/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```

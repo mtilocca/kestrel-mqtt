@@ -28,6 +28,8 @@ pub mod limits;
 #[cfg(feature = "metrics")]
 pub mod metrics;
 pub mod password;
+#[cfg(feature = "persistence")]
+pub mod persistence;
 mod stats;
 pub mod tls;
 
@@ -36,7 +38,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kestrel_core::{RouterConfig, RouterHandle, spawn_router_with_authorizer};
+use kestrel_core::{PersistenceSlot, RouterConfig, RouterHandle, spawn_router_with_persistence};
 use kestrel_session::{
     Closed, ConnectionConfig, HandshakeLimit, PeerInfo, ReadBudget, handle_connection_with_peer,
 };
@@ -97,6 +99,9 @@ pub struct BrokerConfig {
     pub sys_interval: Option<Duration>,
     /// Runs `$CONTROL` commands (ADR-080); `None` = they are all refused.
     pub admin: Option<AdminConfig>,
+    /// What was loaded from disk and the writer for changes (ADR-084);
+    /// `None` = everything in memory only. Taken by `serve_listeners`.
+    pub persistence: Option<PersistenceSlot>,
     /// Serve Prometheus metrics on this bound socket (ADR-081).
     #[cfg(feature = "metrics")]
     pub metrics: Option<Arc<TcpListener>>,
@@ -124,6 +129,7 @@ impl Default for BrokerConfig {
             router: RouterConfig::default(),
             sys_interval: Some(DEFAULT_SYS_INTERVAL),
             admin: None,
+            persistence: None,
             #[cfg(feature = "metrics")]
             metrics: None,
         }
@@ -223,8 +229,13 @@ pub async fn serve_listeners(
     // The router task owns all routing state. It gets the *same* authorizer
     // `Arc` as the connections (ADR-059): one ACL, checked on publish by the
     // connection and on subscribe / Wills / every delivery by the router.
-    let (router, _router_task) =
-        spawn_router_with_authorizer(config.router, Arc::clone(&connection.authorizer));
+    // The stored sessions and retained messages are in place before this
+    // returns: before any accept loop starts (ADR-084).
+    let (router, _router_task) = spawn_router_with_persistence(
+        config.router,
+        Arc::clone(&connection.authorizer),
+        config.persistence.as_ref().and_then(PersistenceSlot::take),
+    );
     let budget = ReadBudget::new(config.large_packet_budget);
     // What `$SYS`, `stats` and `/metrics` are computed from (ADR-081).
     let stats = Arc::new(StatsSource {
@@ -296,6 +307,14 @@ pub async fn serve_listeners(
     let done = tokio::time::timeout(config.shutdown_grace, slots.acquire_many(all))
         .await
         .is_ok();
+    // Every connection has handed its state back: write it all (ADR-084).
+    // A no-op without persistence.
+    if tokio::time::timeout(Duration::from_secs(15), shared.router.persist_finish())
+        .await
+        .is_err()
+    {
+        warn!("the final write to disk did not finish in time");
+    }
     if done {
         info!("all connections closed");
     } else {

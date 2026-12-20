@@ -10,11 +10,38 @@ every such change is listed here.
 
 ### Added
 
+- `kestrel bench`, a load generator in the binary (Cargo feature `bench`, on
+  by default): fan-out, fan-in and pair scenarios, QoS 0/1/2, payload size,
+  rate or full speed, connection-rate and memory-per-connection runs; reports
+  throughput, loss, duplicates, out-of-order, latency percentiles (HDR-style
+  histogram), its own CPU and the broker's CPU and memory; table, JSON and CSV
+  output. `scripts/bench/run-matrix.sh` runs the comparison matrix against
+  Kestrel and Mosquitto under memory caps; method and limits in
+  `docs/benchmarks.md` (ADR-090 to ADR-093).
+- `kestrel-client`: `AsyncClient::publish_start`, which hands a message to the
+  driver and returns before the acknowledgement (`PendingPublish::wait`), for
+  keeping several QoS 1/2 messages in flight from one task.
 - `$SYS/kestrel/…` statistics (retained, every `[sys] interval`), readable
   only by the `admin` role or an explicit rule.
 - An optional Prometheus endpoint (`[metrics] bind`, `GET /metrics`), off
   unless configured; built into the release binaries, `.deb` and Docker image
   (Cargo feature `metrics`).
+
+- **Persistence across restarts** (ADR-084, ADR-086), on by default:
+  retained messages, persistent sessions (subscriptions, queued QoS 1/2
+  messages, in-flight state), and pending delayed Wills are kept in
+  `<state_dir>/kestrel.redb` ([redb](https://crates.io/crates/redb), safe
+  Rust) and loaded before the first client connects. A restart or `kill -9`
+  loses at most one flush interval (default 1 s); a graceful stop loses
+  nothing. New `[persistence]` section (`enabled`, `path`, `sync`,
+  `flush_interval`, `max_bytes`, `on_corrupt`) and
+  `$SYS/kestrel/persistence/{enabled,errors_total,bytes,last_flush_age_seconds,
+  dropped_total}`, also in `kestrel admin stats` and Prometheus. Time spent
+  down counts toward session, message and Will expiry; a clock that went
+  backwards counts as no downtime. A disk error never stops the broker; a
+  corrupt file is moved aside; a file from a newer Kestrel is refused. Cargo
+  feature `persistence` (on in the `kestrel` binary). The file holds payloads
+  in clear text: see the security guide.
 
 ### Security
 

@@ -49,7 +49,9 @@ RestartPreventExitStatus=2
 User=kestrel
 Group=kestrel
 # /var/lib/kestrel (0700, owned by kestrel): development
-# credentials when no tls.cert_file is configured (ADR-058). systemd passes
+# credentials when no tls.cert_file is configured (ADR-058), and the
+# persistence file kestrel.redb (ADR-084: one file, no temporary or lock
+# files next to it, so this directory is all the broker needs to write). systemd passes
 # it as $STATE_DIRECTORY, where Kestrel looks for it. With ProtectSystem=strict
 # it is the only writable path.
 StateDirectory=kestrel
@@ -97,8 +99,8 @@ SystemCallFilter=~@privileged @resources
 SystemCallErrorNumber=EPERM
 
 # --- Resources: a ceiling just above the configured budgets (check-config
-# shows their sum: ~202 MiB with the defaults, ADR-054 + one 19 MiB Argon2
-# check, ADR-065), so a bug can't take the whole 256 MB device; the kernel
+# shows their sum: ~206 MiB with the defaults, ADR-054 + one 19 MiB Argon2
+# check, ADR-065, + redb's 4 MiB cache, ADR-084), so a bug can't take the whole 256 MB device; the kernel
 # kills only Kestrel. Raise it together with limits.max_connections /
 # [memory] / auth.max_concurrent_hashes (and memory.memory_target).
 LimitNOFILE=8192
