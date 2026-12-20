@@ -1994,6 +1994,103 @@ mark as *Superseded* instead.
   `ReadWritePaths=` for them.
 
 
+### ADR-084 — Persistence across restarts with redb (answers Q6)
+- **Context:** the first testers will restart the broker. Until now every
+  retained message, session, queued QoS 1/2 message and pending Will was lost
+  (ADR-005: in memory first). Decided with the user on 2026-12-20: **redb**,
+  **on by default**, batched flush. Pulled forward from Phase 9 into 0.2.0.
+- **Decision:**
+  - **Storage:** one [redb](https://crates.io/crates/redb) file,
+    `<state_dir>/kestrel.redb` (`persistence.path`), mode 0600, in a state
+    directory that is 0700. Cargo feature `persistence`, on in the `kestrel`
+    binary (embedded builds can drop it). Tables carry a format version; a
+    file written by a newer format version is refused, not guessed at.
+  - **What is stored:** retained messages; persistent sessions (expiry > 0):
+    owner, subscriptions and options, queued outgoing QoS 1/2 messages with
+    their packet-id state, inbound QoS 2 state, session expiry as a
+    wall-clock deadline; pending delayed Wills. **Never stored:** QoS 0
+    messages, sessions with expiry 0, statistics, login throttling,
+    connections.
+  - **The router never touches the disk.** The router actor stays the single
+    owner of the in-memory state (`MemorySessionStore`, retained store). It
+    records which entities changed (a dirty set keyed by topic or client id,
+    so a topic retained 100 times a second is written once per flush) and at
+    each flush tick hands owned copies to a dedicated persistence thread,
+    which writes them in **one redb transaction**. Memory use is bounded: the
+    dirty set cannot exceed the existing budgets, there is no unbounded
+    queue.
+  - **Durability knob:** `persistence.sync = "interval"` (default; commit
+    every `flush_interval`, 1 s: a crash or power cut can lose at most the
+    last interval), `"every-write"` (a commit per change; safest, most
+    flash wear) or `"never"` (the OS decides; fastest). SIGTERM always
+    flushes a final batch before exiting.
+  - **Startup:** load the file *before* any listener opens; apply the time
+    that passed while the broker was down to session expiry and Will delays;
+    refuse to load more than the memory budgets allow (drop the oldest,
+    log it, count it). Compact when the file is much larger than the live
+    data.
+  - **Failure rules:** a disk error or a full disk never stops the broker:
+    it keeps serving from memory, logs one ERROR, and counts it in
+    `$SYS/kestrel/persistence/errors_total`. `persistence.max_bytes`
+    (default 64 MiB) caps the file; beyond it, new changes are not stored
+    (counted). A file that cannot be read is moved aside as
+    `kestrel.redb.corrupt-<time>`, the broker starts empty and logs an
+    ERROR (`persistence.on_corrupt = "fail"` makes it refuse to start
+    instead).
+  - **redb's own cache** is capped small (a few MiB) and included in the
+    startup memory summary.
+  - **Privacy:** the file holds message payloads. The state directory
+    permissions protect it; disk encryption is the operator's job (said in
+    the security guide).
+- **Alternatives:** an own append-only log (smaller, gentler on flash, but
+  our own crash-recovery code to get wrong), fjall (LSM, heavier). The user
+  chose redb for its maturity.
+- **Consequences:** the binary grows (measure and report: if redb adds more
+  than 400 KB, tell the user before merging). More write amplification than a
+  log on SD cards; `sync = "never"` and a longer `flush_interval` are the
+  answer for those. Acceptance: 100 consecutive `kill -9` runs with no
+  corruption and no lost QoS 1/2 messages older than one flush interval; a
+  graceful restart loses nothing.
+
+### ADR-085 — WebSockets and bridge: the details (completes ADR-071)
+- **Decision:**
+  - **WebSockets** (`[listener.websocket]`): subprotocol `mqtt`, binary
+    frames only (text frames close the connection), one MQTT packet may span
+    frames, message size capped by `max_packet_size`. `wss` (TLS, the same
+    certificate and settings as the TLS listener) by default; plain `ws`
+    only with `allow_insecure_plain = true`, like the plain TCP listener.
+    **Origin check:** a request with an `Origin` header (a browser) is
+    refused with 403 unless `allowed_origins` lists it; non-browser clients
+    send no Origin and are unaffected. The same authentication, ACLs, per-IP
+    limits, packet limits and budgets as TCP. The handshake counts inside
+    the connect timeout. Cargo feature `websocket`, on in the `kestrel`
+    binary; the dependency footprint is reported (target: at most +150 KB).
+  - **Bridge** (`[[bridge]]`): Kestrel as an MQTT 5 client of an upstream
+    broker (TLS required unless `allow_insecure_plain`), using
+    `kestrel-client`. The local side is an **in-process connection with its
+    own principal** `bridge:<name>`: it passes through the same session and
+    router code as any client, so **the ACL decides** what a bridge may
+    publish and read, and a bridge has no rights until a role is granted
+    (deny by default). Directions `out`, `in` or `both` per mapping;
+    `local_prefix`/`remote_prefix` rewrite; QoS capped at the mapping's QoS.
+  - **Loop prevention:** every bridged message carries the user property
+    `kestrel-origin` with a random node id (created once, kept in the state
+    directory). A message that already carries our own node id is dropped.
+    Two Kestrels bridged to each other in both directions therefore don't
+    echo.
+  - **Offline buffering:** outbound messages wait in a queue bounded by
+    `buffer_bytes` (default 4 MiB, counted in the memory budget); when full,
+    the oldest are dropped and counted. The queue is memory only (not
+    persisted). Reconnect with exponential backoff and jitter (1 s to 60 s).
+    State in `$SYS/kestrel/bridge/<name>/{state,queued_bytes,dropped_total,
+    sent_total,received_total}`.
+  - **Credentials** come from a file (`password_file`) or a client
+    certificate, never inline in the main config.
+- **Consequences:** the bridge needs one new seam: an authenticated
+  in-process connection (the same session task over an in-memory stream,
+  principal given by the broker, not by CONNECT). The WebSocket work makes
+  the session transport generic over the stream type; the bridge reuses it.
+
 ---
 
 ## Open questions (to answer when we reach the phase)
@@ -2007,7 +2104,7 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 | ~~Q3~~ | ~~rustls crypto provider~~ | — | **Closed:** `ring` (ADR-056). |
 | ~~Q4~~ | ~~Certificate revocation~~ | — | **Closed:** CRL files, reloaded on SIGHUP (ADR-057). |
 | ~~Q5~~ | ~~MQTT over WebSockets~~ | — | **Closed:** yes, in 0.2.0 (ADR-071). |
-| Q6 | **Persistence backend**: `redb`, `fjall`, or a custom append-only log? Flash type (eMMC, SD, raw NAND/UBIFS)? | Phase 9 | Drives write-amplification strategy. |
+| ~~Q6~~ | ~~Persistence backend~~ | — | **Closed:** redb, on by default, 1 s batched flush (ADR-084). |
 | Q7 | **DDS library**: `hdds`, `rustdds` or `dust_dds`? Does it support dynamic types in Rust, armv7, our `cargo deny` policy? Interop with ROS 2? | Phase 10.1 spike (can run earlier) | Scope decided in ADR-027 (MQTT ↔ DDS bridge); candidate `hdds`. See [08](08-future-protocols.md) §3. |
 | ~~Q8~~ | ~~AMQP version~~ | — | **Closed:** AMQP dropped (ADR-027). |
 | Q9 | Is there a **real product / device** this will ship in (affects CRA classification, support period)? | Phase 8 | |

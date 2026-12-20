@@ -16,6 +16,8 @@ and gives devices the **embedded client SDK**. Roadmap: Phase 7 in
 | Q17 SDK targets | **ESP32-S3** (Xtensa); **STM32H753ZI** (Nucleo, on-board Ethernet), **STM32U** (Nucleo), **STM32F** chips. ESP32-C3/C6 (RISC-V) dropped from 0.2.0 (2026-12-12) |
 | `.deb` maintainer | stays the project's issues page: no personal email is published. Docs show downloading with `curl` |
 | Benchmark hardware | the user's **Arduino board (16 GB RAM, Linux)**, with Kestrel's memory capped by cgroups at 256 MB and 512 MB to mimic gateways; plus the same runs in Docker on the Mac for regression tracking |
+| Q6 persistence | **redb**, **on by default**, 1 s batched flush; retained messages, persistent sessions, queued QoS 1/2 and pending Wills survive restarts and `kill -9` (ADR-084). Pulled forward from Phase 9 (2026-12-20) |
+| Release scope (2026-12-20) | 0.2.0 now also contains persistence (M6); WebSockets and the bridge (M4) stay in. Benchmark numbers (M3) are the headline of the announcement. Each milestone is still merged and committed on its own, so any of them can be cut |
 | Scope control | two tracks, five milestones, each merged and committed on its own; if one runs long, it moves to 0.3.0 rather than delaying the others |
 
 ## 2. Milestones
@@ -27,6 +29,7 @@ and gives devices the **embedded client SDK**. Roadmap: Phase 7 in
 | M3 | **Benchmarks** | `kestrel bench`: N publishers / M subscribers, payload, QoS, rate, duration → throughput, p50/p99/p999 latency (HDR histogram), CPU, RSS. `docs/benchmarks.md` with numbers on the Arduino board (cgroup 256 MB / 512 MB) and Docker on the Mac; comparison run against Mosquitto on the same board | reproducible numbers recorded; memory stays inside the budget under the heaviest run |
 | M4 | **Connectivity** | WebSockets listener (`[listener.websocket]`, `wss` default, `allow_insecure_plain` for `ws`); bridge (`[[bridge]]`: remote address, TLS/CA/credentials or client cert, topic mappings with direction, QoS, prefix rewrite, store-and-forward budget, reconnect backoff; loop prevention); bridge state in `$SYS` | interop: MQTT.js over `wss`; bridge to Mosquitto and to a second Kestrel both ways, offline buffering, reconnect; no loops |
 | M5 | **Embedded SDK** | `kestrel-client` adapters: `embassy-net` (all boards), ESP-IDF / `esp-hal` networking; examples: ESP32-S3 (Xtensa toolchain via espup, esp-hal + embassy, Wi-Fi), STM32H753ZI (embassy-stm32 + Ethernet), STM32F (build target; board example if a board with a network is available), STM32U (network decided by the board's model); TLS on device via `embedded-tls` where it fits, documented RAM/flash per example; CI builds every example target; hardware-in-the-loop by hand against a real Kestrel | each example builds in CI; each runs on the real board, connects over TLS with a password, publishes and subscribes; RAM/flash table published |
+| M6 | **Persistence** | redb-backed `SessionStore`/retained store behind the router, dirty-set coalescing, flush thread, `[persistence]` config (ADR-084); `$SYS/kestrel/persistence/…`; startup load with expiry catch-up; corrupt-file handling; graceful flush on SIGTERM | 100 consecutive `kill -9` runs with no corruption and no lost QoS 1/2 older than the flush interval; restart keeps retained, sessions, queues, delayed Wills; e2e scenario extended with a mid-run restart |
 
 C API (`cbindgen` static library) stays for 0.3.0, so the SDK lands first for
 Rust firmware.
@@ -39,10 +42,17 @@ Rust firmware.
 | 1 | B | M1 Observability, then M2 Admin (broker side) |
 | 1 | A | M5 Embedded SDK (adapters, examples, CI targets) and `kestrel admin` client commands for M2 |
 | 2 | me | merge, tests, review of M1+M2 → you commit (release candidate milestone 1) |
-| 3 | B | M4 Connectivity (WebSockets, bridge); A: bridge client side if needed, `kestrel bench` (M3 tool) |
-| 4 | you + me | M3 benchmark runs on the Arduino board (I prepare the scripts; you run them on the board) |
-| 5 | me | merge, full suite, docs (guides: admin, monitoring, bridging, SDK), CHANGELOG |
-| 6 | you | dry run, tag `v0.2.0` |
+| 2b | you | commit round 1 and the admin fixes (done: `a7ecd7b`, `e48be6b`) |
+| 3 | me | contract for round 2: ADR-084/085, `[persistence]` config (§3a), plan; you commit |
+| 4 | **B** | **M6 persistence**: core/session/broker, `[persistence]`, kill -9 loop test, e2e restart check |
+| 4 | **A** | **M3 `kestrel bench`** (+ the benchmark scripts for your board) |
+| 5 | me | merge, full suite, review of M6 (security: file permissions, payloads on disk) → you commit |
+| 6 | you + me | M3 benchmark runs on the Arduino board; numbers into `docs/benchmarks.md` |
+| 7 | **B** | **M4a WebSockets** and the in-process connection seam (session transport generic over the stream) |
+| 7 | **A** | **M4b bridge** (`[[bridge]]`, ADR-085) on that seam; interop with Mosquitto and a second Kestrel |
+| 8 | me | merge, full suite, review of M4 → you commit |
+| 9 | me | docs (guides: admin, monitoring, persistence, WebSockets, bridging, SDK), CHANGELOG, version bump, README table |
+| 10 | you | `.deb`/systemd test on Linux, release dry run, tag `v0.2.0`, announce |
 
 Reviews: one per merge point, critical/major only, one fix round (as before).
 
@@ -52,11 +62,19 @@ Reviews: one per merge point, critical/major only, one fix round (as before).
 new remote `admin` subcommands). Writer B: `crates/kestrel-core/**`,
 `kestrel-session/**`, `kestrel-broker/**`, the rest of `kestrel-mqtt/**`
 (`broker`, config, `admin passwd`), `dist/**`, workflows. `control.rs` is the
-contract. ADRs: A from 072, B from 080.
+contract. ADRs: A from 072, B from 080 for round 1; for round 2, 084 and 085 are the contract and A writes from 090, B from 086.
 
 ## 3a. Config sections (contract for Writer B)
 
 ```toml
+[persistence]            # M6, on by default (ADR-084)
+# enabled = true
+# path = "<state_dir>/kestrel.redb"
+# sync = "interval"          # "interval" | "every-write" | "never"
+# flush_interval = "1s"      # 100ms..=1h; only for sync = "interval"
+# max_bytes = "64MiB"
+# on_corrupt = "move-aside"  # or "fail"
+
 [sys]                    # on by default
 enabled = true
 interval = "10s"         # at least 1s

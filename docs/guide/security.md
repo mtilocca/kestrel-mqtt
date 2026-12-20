@@ -48,17 +48,23 @@ certificate has expired.
 
 ## 2. Users and passwords
 
+The password file lives in `/var/lib/kestrel`, the service's own state
+directory, **not** in `/etc/kestrel`: under the systemd unit `/etc/kestrel` is
+read-only, and the broker must be able to write the file when you add or
+delete users over `$CONTROL` (`kestrel admin users ...`). The state directory
+belongs to the `kestrel` user, so run the commands as that user:
+
 ```sh
-sudo kestrel admin passwd add sensor-7 -f /etc/kestrel/passwd
-printf '%s\n' "$PASSWORD" | sudo kestrel admin passwd add grafana --password-stdin -f /etc/kestrel/passwd
-sudo kestrel admin passwd list -f /etc/kestrel/passwd
-sudo kestrel admin passwd delete sensor-7 -f /etc/kestrel/passwd
+sudo -u kestrel kestrel admin passwd add sensor-7 -f /var/lib/kestrel/passwd
+printf '%s\n' "$PASSWORD" | sudo -u kestrel kestrel admin passwd add grafana --password-stdin -f /var/lib/kestrel/passwd
+sudo -u kestrel kestrel admin passwd list -f /var/lib/kestrel/passwd
+sudo -u kestrel kestrel admin passwd delete sensor-7 -f /var/lib/kestrel/passwd
 sudo systemctl reload kestrel
 ```
 
 ```toml
 [auth]
-password_file = "/etc/kestrel/passwd"
+password_file = "/var/lib/kestrel/passwd"
 ```
 
 **While the broker runs, change users with `kestrel admin users …` (over
@@ -92,6 +98,21 @@ kestrel pub -H gateway.local --cafile ca.pem -u sensor-7 -P '…' -t devices/sen
 
 A refused QoS 1 publish exits non-zero with `0x87 Not authorized`, and the
 broker logs the user and the topic.
+
+To change the rules while the broker runs (`kestrel admin acl set …`), keep
+them in their own file in the service's state directory, for the same reason
+as the password file (`/etc/kestrel` is read-only for the service):
+
+```toml
+[acl]
+file = "/var/lib/kestrel/acl.toml"
+```
+
+The file holds the same keys as the `[acl]` table, without the `acl.` prefix.
+Create it as the service user, so the broker can write it:
+`sudo -u kestrel install -m 0600 /dev/null /var/lib/kestrel/acl.toml`. Rules
+kept inline in `kestrel.toml` still work; they just can't be changed over
+`$CONTROL`.
 
 ## 4. Client certificates (mTLS)
 
