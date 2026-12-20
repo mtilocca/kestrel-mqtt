@@ -8,8 +8,35 @@ every such change is listed here.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-XX
+
+Operable and restart-safe: the broker keeps its state across restarts, can be
+watched (`$SYS`, Prometheus) and managed while running (`kestrel admin`),
+comes with a load generator, and the embedded client gets a preview SDK.
+Upgrading from 0.1.0: nothing in your configuration needs to change.
+Persistence is on by default and creates `kestrel.redb` in the state
+directory; set `[persistence] enabled = false` to keep the 0.1.0 behaviour.
+WebSockets and bridging to cloud brokers move to 0.3.0.
+
 ### Added
 
+- **Admin over MQTT** (ADR-071, ADR-080, ADR-083): request/response commands
+  on `$CONTROL/kestrel/v1/…` (list or disconnect clients, list or delete
+  sessions, add, change or delete users, read or replace the ACL, reload,
+  statistics), allowed only to the `admin` role or an explicit rule, never
+  routed, retained or logged with their payload, every change audited. The
+  new `kestrel admin clients|sessions|users|acl|reload|stats` subcommands
+  speak it over TLS. Users and the ACL can be changed remotely when their
+  files are writable by the broker (`auth.password_file` and `acl.file`; under
+  the systemd unit keep them in `/var/lib/kestrel`, see the security guide).
+- **Embedded client SDK, preview** (ADR-072, `sdk/`): an `embassy` adapter for
+  `kestrel-client` (feature `embedded`, `no_std`) with TLS on the device
+  (`embedded-tls`, pinned CA), and examples for the ESP32-S3, the STM32H753ZI
+  (Ethernet) and the STM32U575 with the ST67 Wi-Fi module. They build in CI;
+  they have **not been run on hardware yet**. STM32F is a build target only.
+- **Quick start for Linux** (`examples/quickstart/`): a step-by-step guide and
+  three scripts: fake sensors and motors, a live terminal dashboard, and a
+  performance and admin console.
 - `kestrel bench`, a load generator in the binary (Cargo feature `bench`, on
   by default): fan-out, fan-in and pair scenarios, QoS 0/1/2, payload size,
   rate or full speed, connection-rate and memory-per-connection runs; reports

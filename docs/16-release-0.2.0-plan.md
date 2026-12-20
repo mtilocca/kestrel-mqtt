@@ -18,6 +18,7 @@ and gives devices the **embedded client SDK**. Roadmap: Phase 7 in
 | Benchmark hardware | the user's **Arduino board (16 GB RAM, Linux)**, with Kestrel's memory capped by cgroups at 256 MB and 512 MB to mimic gateways; plus the same runs in Docker on the Mac for regression tracking |
 | Q6 persistence | **redb**, **on by default**, 1 s batched flush; retained messages, persistent sessions, queued QoS 1/2 and pending Wills survive restarts and `kill -9` (ADR-084). Pulled forward from Phase 9 (2026-12-20) |
 | Release scope (2026-12-20) | 0.2.0 now also contains persistence (M6); WebSockets and the bridge (M4) stay in. Benchmark numbers (M3) are the headline of the announcement. Each milestone is still merged and committed on its own, so any of them can be cut |
+| Scope cut (2026-12-20) | **WebSockets and the bridge (M4) move to 0.3.0** so 0.2.0 can ship with persistence, `kestrel bench` and its numbers. M4's design stays in ADR-071/085. 0.2.0 is tagged once the benchmark numbers are in `docs/benchmarks.md` |
 | Scope control | two tracks, five milestones, each merged and committed on its own; if one runs long, it moves to 0.3.0 rather than delaying the others |
 
 ## 2. Milestones
