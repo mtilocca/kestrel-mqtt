@@ -19,11 +19,16 @@
 //! The configuration file and the `kestrel` command live in `kestrel-mqtt`;
 //! this crate takes a ready [`BrokerConfig`] and listeners.
 
+pub mod admin;
 pub mod authn;
 pub mod bind;
 pub mod control;
+pub mod files;
 pub mod limits;
+#[cfg(feature = "metrics")]
+pub mod metrics;
 pub mod password;
+mod stats;
 pub mod tls;
 
 use std::collections::HashMap;
@@ -33,7 +38,7 @@ use std::time::Duration;
 
 use kestrel_core::{RouterConfig, RouterHandle, spawn_router_with_authorizer};
 use kestrel_session::{
-    ConnectionConfig, HandshakeLimit, PeerInfo, ReadBudget, handle_connection_with_peer,
+    Closed, ConnectionConfig, HandshakeLimit, PeerInfo, ReadBudget, handle_connection_with_peer,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -41,8 +46,10 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, info_span, warn};
 
+pub use admin::{AdminBackend, AdminConfig, AdminError};
 pub use limits::ConnectionRate;
 use limits::{IpSlots, RateLimiter};
+use stats::StatsSource;
 use tls::TlsServer;
 
 /// Default port: MQTT over TLS (IANA), on 127.0.0.1 (ADR-058).
@@ -86,7 +93,17 @@ pub struct BrokerConfig {
     /// Router limits: outbox sizes, subscriptions per client, retained
     /// messages (docs/10-phase-3-plan.md §5).
     pub router: RouterConfig,
+    /// How often `$SYS/kestrel/…` is published; `None` = never (ADR-081).
+    pub sys_interval: Option<Duration>,
+    /// Runs `$CONTROL` commands (ADR-080); `None` = they are all refused.
+    pub admin: Option<AdminConfig>,
+    /// Serve Prometheus metrics on this bound socket (ADR-081).
+    #[cfg(feature = "metrics")]
+    pub metrics: Option<Arc<TcpListener>>,
 }
+
+/// Default `sys.interval`.
+pub const DEFAULT_SYS_INTERVAL: Duration = Duration::from_secs(10);
 
 impl Default for BrokerConfig {
     fn default() -> Self {
@@ -105,6 +122,10 @@ impl Default for BrokerConfig {
             max_handshaking: 100,
             connection: ConnectionConfig::default(),
             router: RouterConfig::default(),
+            sys_interval: Some(DEFAULT_SYS_INTERVAL),
+            admin: None,
+            #[cfg(feature = "metrics")]
+            metrics: None,
         }
     }
 }
@@ -204,13 +225,48 @@ pub async fn serve_listeners(
     // connection and on subscribe / Wills / every delivery by the router.
     let (router, _router_task) =
         spawn_router_with_authorizer(config.router, Arc::clone(&connection.authorizer));
+    let budget = ReadBudget::new(config.large_packet_budget);
+    // What `$SYS`, `stats` and `/metrics` are computed from (ADR-081).
+    let stats = Arc::new(StatsSource {
+        router: router.clone(),
+        counters: Arc::clone(&connection.counters),
+        budgets: [
+            Some(&budget),
+            connection.write_budget.as_ref(),
+            connection.inflight_budget.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect(),
+        max_connections: config.max_connections,
+        started: Instant::now(),
+    });
+    if let Some(admin) = config.admin {
+        connection.control = Some(Arc::new(admin::Admin {
+            config: admin,
+            router: router.clone(),
+            stats: Arc::clone(&stats),
+        }));
+    }
+    if let Some(every) = config.sys_interval {
+        tokio::spawn(stats::publish_sys(
+            Arc::clone(&stats),
+            every,
+            shutdown.clone(),
+        ));
+    }
+    #[cfg(feature = "metrics")]
+    if let Some(listener) = config.metrics {
+        tokio::spawn(metrics::serve(listener, stats, shutdown.clone()));
+    }
     // `Arc`: every task gets its own cheap handle to the same state.
     let shared = Arc::new(Shared {
         connection: Arc::new(connection),
         slots: Arc::new(Semaphore::new(config.max_connections)),
         per_ip: Arc::new(IpSlots::new(config.max_connections_per_ip)),
         rate: config.max_connection_rate_per_ip.map(RateLimiter::new),
-        budget: ReadBudget::new(config.large_packet_budget),
+        budget,
         router,
         max_connections: config.max_connections,
     });
@@ -314,15 +370,18 @@ async fn accept_loop(listener: Listener, shared: Arc<Shared>, shutdown: Cancella
         if let Some(rate) = &shared.rate
             && !rate.allow(peer.ip(), now)
         {
+            shared.connection.counters.refused.increment();
             refusals.log(peer, now, "connection rate limit reached");
             continue;
         }
         // `try_acquire_owned`: take a permit now or fail; never wait.
         let Ok(permit) = Arc::clone(&shared.slots).try_acquire_owned() else {
+            shared.connection.counters.refused.increment();
             warn!(%peer, limit = shared.max_connections, "connection limit reached, closing");
             continue;
         };
         let Some(ip_slot) = shared.per_ip.try_acquire(peer.ip()) else {
+            shared.connection.counters.refused.increment();
             refusals.log(peer, now, "per-IP connection limit reached");
             continue;
         };
@@ -372,6 +431,7 @@ async fn serve_connection(
         Some(tls) => {
             let Some((stream, identity)) = tls_handshake(stream, &tls, deadline, shared).await
             else {
+                shared.connection.counters.refused.increment();
                 return;
             };
             peer.certificate_identity = identity;
@@ -380,6 +440,16 @@ async fn serve_connection(
             handle_connection_with_peer(stream, peer, config, budget, router).await
         }
     };
+    // Never got as far as CONNACK 0x00: count it as refused.
+    if matches!(
+        closed,
+        Closed::Refused(_)
+            | Closed::UnsupportedProtocol { .. }
+            | Closed::NoConnect
+            | Closed::ConnectTimeout
+    ) {
+        shared.connection.counters.refused.increment();
+    }
     info!(?closed, "connection closed");
 }
 

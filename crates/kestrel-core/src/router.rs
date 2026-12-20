@@ -27,6 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
+use crate::admin::{ClientSummary, ListPage, SessionSummary};
 use crate::outbox::{OutboxLimits, OutboxReceiver};
 use crate::state::RouterState;
 use crate::stats::RouterStats;
@@ -172,6 +173,27 @@ pub(crate) enum RouterCmd {
         connection: ConnectionId,
         will: Option<Will>,
         state: ConnectionState,
+    },
+    /// The broker's `$SYS` statistics.
+    PublishSys(Vec<Message>),
+    // The admin interface (ADR-080). Each answers on its `oneshot`.
+    ListClients {
+        after: Option<String>,
+        limit: usize,
+        reply: oneshot::Sender<ListPage<ClientSummary>>,
+    },
+    ListSessions {
+        after: Option<String>,
+        limit: usize,
+        reply: oneshot::Sender<ListPage<SessionSummary>>,
+    },
+    Kick {
+        client_id: String,
+        reply: oneshot::Sender<bool>,
+    },
+    DeleteSession {
+        client_id: String,
+        reply: oneshot::Sender<bool>,
     },
 }
 
@@ -343,6 +365,65 @@ impl RouterHandle {
         .await
     }
 
+    /// Publishes the broker's statistics on `$SYS/…` topics (retained).
+    /// The only way anything reaches `$SYS`: clients can't.
+    pub async fn publish_sys(&self, messages: Vec<Message>) -> Result<(), RouterClosed> {
+        self.send(RouterCmd::PublishSys(messages)).await
+    }
+
+    /// Connected clients after `after`, sorted by client id, at most `limit`.
+    pub async fn list_clients(
+        &self,
+        after: Option<String>,
+        limit: usize,
+    ) -> Result<ListPage<ClientSummary>, RouterClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(RouterCmd::ListClients {
+            after,
+            limit,
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| RouterClosed)
+    }
+
+    /// Stored sessions after `after`, sorted by client id, at most `limit`.
+    pub async fn list_sessions(
+        &self,
+        after: Option<String>,
+        limit: usize,
+    ) -> Result<ListPage<SessionSummary>, RouterClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(RouterCmd::ListSessions {
+            after,
+            limit,
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| RouterClosed)
+    }
+
+    /// Disconnects a client (`0x98`); `false` if it isn't connected.
+    pub async fn kick(&self, client_id: String) -> Result<bool, RouterClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(RouterCmd::Kick { client_id, reply }).await?;
+        rx.await.map_err(|_| RouterClosed)
+    }
+
+    /// Ends a session (disconnecting its client); `false` if there is none.
+    pub async fn delete_session(&self, client_id: String) -> Result<bool, RouterClosed> {
+        let (reply, rx) = oneshot::channel();
+        self.send(RouterCmd::DeleteSession { client_id, reply })
+            .await?;
+        rx.await.map_err(|_| RouterClosed)
+    }
+
+    /// Bytes of PUBLISH messages handed to the router and not processed yet.
+    #[must_use]
+    pub fn in_flight_bytes(&self) -> usize {
+        (self.in_flight_max as usize).saturating_sub(self.in_flight.available_permits())
+    }
+
     /// The router's counters (deliveries, drops, wills, queued bytes).
     #[must_use]
     pub fn stats(&self) -> &RouterStats {
@@ -422,6 +503,7 @@ async fn run(mut state: RouterState, mut rx: mpsc::Receiver<RouterCmd>) {
             },
             () = next_event => state.tick(Instant::now()),
         }
+        state.update_gauges();
     }
 }
 
@@ -467,6 +549,27 @@ fn handle(state: &mut RouterState, cmd: RouterCmd) {
             state: saved,
         } => {
             state.disconnect_session(connection, will, saved, Instant::now());
+        }
+        RouterCmd::PublishSys(messages) => state.publish_sys(messages),
+        RouterCmd::ListClients {
+            after,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(state.list_clients(after.as_deref(), limit, Instant::now()));
+        }
+        RouterCmd::ListSessions {
+            after,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(state.list_sessions(after.as_deref(), limit));
+        }
+        RouterCmd::Kick { client_id, reply } => {
+            let _ = reply.send(state.kick(&client_id));
+        }
+        RouterCmd::DeleteSession { client_id, reply } => {
+            let _ = reply.send(state.delete_session(&client_id, Instant::now()));
         }
     }
 }
@@ -612,6 +715,7 @@ mod tests {
             clean_start: true,
             expiry_secs: 3600,
             principal: crate::Principal::default(),
+            peer: None,
         };
         let _dev = router
             .connect_session("dev".into(), dev, persistent)
@@ -663,6 +767,7 @@ mod tests {
             clean_start: false,
             expiry_secs,
             principal: crate::Principal::default(),
+            peer: None,
         };
         let dev = ConnectionId::new();
         let _first = router

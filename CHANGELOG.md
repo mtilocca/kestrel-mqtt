@@ -8,6 +8,21 @@ every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- `$SYS/kestrel/…` statistics (retained, every `[sys] interval`), readable
+  only by the `admin` role or an explicit rule.
+- An optional Prometheus endpoint (`[metrics] bind`, `GET /metrics`), off
+  unless configured; built into the release binaries, `.deb` and Docker image
+  (Cargo feature `metrics`).
+
+### Fixed
+
+- The development server certificate now carries Authority and Subject Key
+  Identifiers, so strict verifiers (Python 3.13) accept it. An older
+  development certificate without them is replaced at the next start; the
+  CA and the password are kept.
+
 ## [0.1.0] - 2026-12-01
 
 The first public release: an MQTT 5 broker for embedded Linux gateways,

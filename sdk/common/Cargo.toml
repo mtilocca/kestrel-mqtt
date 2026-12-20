@@ -1,0 +1,41 @@
+# Shared by the board examples: build-time settings, TLS with certificate
+# verification, and the demo application. `no_std`; also tested on the host.
+# Its own workspace: firmware crates stay out of the broker's `cargo` builds.
+[workspace]
+
+[package]
+name = "kestrel-sdk"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[features]
+# Send everything, password included, in clear text to a `[listener.plain]`.
+# For debugging on a bench only.
+insecure-plain = []
+
+[dependencies]
+kestrel-client = { path = "../../crates/kestrel-client", features = ["embedded"] }
+bytes = { version = "1.12", default-features = false }
+# `rustpki`: certificate chain and name checks in pure Rust (no C `ring`
+# build for the microcontroller).
+embedded-tls = { version = "0.19", default-features = false, features = ["rustpki"] }
+embedded-io-async = "0.7"
+embassy-time = "0.5"
+embassy-sync = "0.8"
+# embedded-tls 0.19 takes its randomness through rand_core 0.6.
+rand_core = { version = "0.6", default-features = false }
+
+[build-dependencies]
+# Reads the CA certificate (PEM) at build time; only DER goes into flash.
+rustls-pki-types = { version = "1", features = ["std"] }
+
+[dev-dependencies]
+kestrel-broker = { path = "../../crates/kestrel-broker" }
+tokio = { version = "1", features = ["net", "io-util", "rt", "macros", "time", "sync"] }
+embedded-io-adapters = { version = "0.7", features = ["tokio-1"] }
+embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+tokio-util = "0.7"

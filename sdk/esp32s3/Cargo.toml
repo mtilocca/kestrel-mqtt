@@ -1,0 +1,37 @@
+# ESP32-S3 (Xtensa), esp-hal + embassy + Wi-Fi. Its own workspace and toolchain
+# (`espup install --targets esp32s3`).
+[workspace]
+
+[package]
+name = "kestrel-esp32s3"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[features]
+insecure-plain = ["kestrel-sdk/insecure-plain"]
+
+[dependencies]
+kestrel-sdk = { path = "../common" }
+embassy-executor = "0.10"
+embassy-time = "0.5"
+embassy-net = { version = "0.9", features = ["tcp", "dhcpv4", "proto-ipv4", "medium-ethernet"] }
+static_cell = "2"
+esp-hal = { version = "1.3", features = ["esp32s3", "unstable"] }
+esp-rtos = { version = "0.5", features = ["esp32s3", "embassy", "esp-radio", "esp-alloc"] }
+esp-radio = { version = "1.0.0-rc.0", features = ["esp32s3", "wifi", "unstable"] }
+esp-alloc = { version = "0.12", features = ["esp32s3"] }
+esp-println = { version = "0.19", features = ["esp32s3"] }
+esp-backtrace = { version = "0.21", features = ["esp32s3", "panic-handler", "println"] }
+esp-bootloader-esp-idf = { version = "0.7", features = ["esp32s3"] }
+
+# The Wi-Fi driver does not work unoptimised, even while developing.
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = 2

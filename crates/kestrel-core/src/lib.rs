@@ -40,6 +40,7 @@
 //! replace them with protocol-neutral types.
 
 pub mod acl;
+pub mod admin;
 pub mod auth;
 pub mod outbox;
 pub mod retained;
@@ -50,6 +51,7 @@ pub mod stats;
 pub mod types;
 
 pub use acl::{Acl, AclError, AclRules, Permission, Role, Rule, SharedAcl, UserRoles};
+pub use admin::{ClientSummary, ListPage, SessionSummary, is_broker_topic};
 pub use auth::{Action, AllowAll, AuthMethod, Authorizer, Principal};
 pub use outbox::{Full, OutboxLimits, OutboxReceiver};
 pub use retained::{MemoryRetainedStore, RetainOutcome, RetainedStore};

@@ -28,7 +28,10 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 use tokio_util::codec::{Decoder, Encoder};
 
+use std::sync::Arc;
+
 use crate::budget::ReadBudget;
+use crate::counters::Counters;
 
 /// Packets above this size leave a big allocation behind in the read buffer
 /// (reported through `take_large_packet_flag`), even without a budget.
@@ -57,6 +60,8 @@ pub struct MqttCodec {
     /// [`MqttCodec::large_packet_decoded`]).
     large_packet_decoded: bool,
     large_packet_encoded: bool,
+    /// Where to count packets and bytes (the broker's statistics).
+    counters: Option<Arc<Counters>>,
 }
 
 impl MqttCodec {
@@ -74,7 +79,18 @@ impl MqttCodec {
             completed: None,
             large_packet_decoded: false,
             large_packet_encoded: false,
+            counters: None,
         }
+    }
+
+    /// Counts every packet read and written here.
+    pub(crate) fn set_counters(&mut self, counters: Arc<Counters>) {
+        self.counters = Some(counters);
+    }
+
+    /// The client's Maximum Packet Size, if it named one.
+    pub(crate) fn peer_max_packet_size(&self) -> Option<u32> {
+        self.peer_max_packet_size
     }
 
     /// Like [`MqttCodec::new`], but packets larger than `small_packet_limit`
@@ -243,6 +259,12 @@ impl Decoder for MqttCodec {
         // (`decode` re-reads the 2–5 header bytes; sharing the parse would need
         // a new kestrel-codec API for a negligible gain.)
         let packet = decode(src, self.max_packet_size).map_err(decode_error)?;
+        if let (Some(packet), Some(counters)) = (&packet, &self.counters) {
+            counters.bytes_received.add(size);
+            if matches!(packet, Packet::Publish(_)) {
+                counters.messages_received.increment();
+            }
+        }
         if packet.is_some() {
             // Complete. A large packet keeps its bytes reserved until the
             // connection is done with it (`take_completed_reservation`). One
@@ -281,6 +303,12 @@ impl Encoder<Packet> for MqttCodec {
         {
             dst.truncate(start); // un-write it: the packet must not be sent
             return Err(WriteError::TooLargeForPeer { size, max });
+        }
+        if let Some(counters) = &self.counters {
+            counters.bytes_sent.add(size);
+            if matches!(packet, Packet::Publish(_)) {
+                counters.messages_sent.increment();
+            }
         }
         Ok(())
     }

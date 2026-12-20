@@ -27,9 +27,12 @@
 
 mod security;
 
-pub use security::{SecuritySettings, parse_rate, render_rate};
+pub use security::{
+    SecuritySettings, acl_document, acl_from_document, acl_from_toml, parse_rate, render_rate,
+};
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
@@ -336,6 +339,21 @@ struct File {
     tls: security::TlsSection,
     auth: security::AuthSection,
     acl: security::AclSection,
+    sys: SysSection,
+    metrics: MetricsSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct SysSection {
+    enabled: V<bool>,
+    interval: V<Dur>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct MetricsSection {
+    bind: V<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -553,6 +571,8 @@ pub struct Settings {
     pub source: String,
     /// TLS, authentication, ACL, development credentials (Phase 6).
     pub security: SecuritySettings,
+    /// `metrics.bind`: serve Prometheus metrics there (`None` = off).
+    pub metrics_bind: Option<SocketAddr>,
 }
 
 impl Default for Settings {
@@ -567,6 +587,7 @@ impl Default for Settings {
             memory_target: Some(DEFAULT_MEMORY_TARGET),
             source: "built-in defaults".to_owned(),
             security: SecuritySettings::default(),
+            metrics_bind: None,
         }
     }
 }
@@ -991,6 +1012,41 @@ fn validate(ctx: &Ctx<'_>, file: &File) -> Result<Settings, ConfigError> {
         1_000_000,
     )?);
 
+    // [sys]
+    let interval = ctx
+        .range(
+            "sys.interval",
+            &file.sys.interval,
+            Dur(kestrel_broker::DEFAULT_SYS_INTERVAL),
+            Dur(Duration::from_secs(1)),
+            Dur(Duration::from_secs(86_400)),
+        )?
+        .0;
+    let sys_enabled = file.sys.enabled.as_ref().is_none_or(|v| *v.get_ref());
+    broker.sys_interval = sys_enabled.then_some(interval);
+
+    // [metrics]: absent = off.
+    let metrics_bind = match &file.metrics.bind {
+        None => None,
+        Some(bind) if cfg!(not(feature = "metrics")) => {
+            return Err(ctx.error(
+                Some(bind.span()),
+                "metrics.bind needs a kestrel built with the `metrics` feature \
+                 (cargo build --features metrics)"
+                    .into(),
+            ));
+        }
+        Some(bind) => Some(bind.get_ref().parse().map_err(|_| {
+            ctx.error(
+                Some(bind.span()),
+                format!(
+                    "metrics.bind = {:?} is not an address like \"127.0.0.1:9883\"",
+                    bind.get_ref()
+                ),
+            )
+        })?),
+    };
+
     // [log]
     let log = LogSettings {
         level: file
@@ -1026,6 +1082,7 @@ fn validate(ctx: &Ctx<'_>, file: &File) -> Result<Settings, ConfigError> {
         memory_target,
         source: ctx.source.to_owned(),
         security,
+        metrics_bind,
     })
 }
 
@@ -1385,6 +1442,19 @@ impl Settings {
         line(format!("command_capacity = {}", r.command_capacity));
         line(String::new());
         line(self.security.render_sections());
+        line("[sys]".into());
+        line(format!("enabled = {}", b.sys_interval.is_some()));
+        line(format!(
+            "interval = \"{}\"",
+            Dur(b
+                .sys_interval
+                .unwrap_or(kestrel_broker::DEFAULT_SYS_INTERVAL))
+        ));
+        if let Some(bind) = self.metrics_bind {
+            line(String::new());
+            line("[metrics]".into());
+            line(format!("bind = \"{bind}\""));
+        }
         out
     }
 }
@@ -1614,6 +1684,28 @@ mod tests {
                     "{key} missing from the example"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sys_and_metrics_sections() {
+        let s = parse("").unwrap();
+        assert_eq!(s.broker.sys_interval, Some(Duration::from_secs(10)));
+        assert_eq!(s.metrics_bind, None, "metrics are off unless asked for");
+        let s = parse("[sys]\nenabled = false\n").unwrap();
+        assert_eq!(s.broker.sys_interval, None);
+        assert!(parse(&s.render()).unwrap().broker.sys_interval.is_none());
+        let s = parse("[sys]\ninterval = \"2s\"\n").unwrap();
+        assert_eq!(s.broker.sys_interval, Some(Duration::from_secs(2)));
+        assert!(parse("[sys]\ninterval = \"100ms\"\n").is_err());
+        let with_metrics = parse("[metrics]\nbind = \"127.0.0.1:9883\"\n");
+        if cfg!(feature = "metrics") {
+            let s = with_metrics.unwrap();
+            assert_eq!(s.metrics_bind, Some(([127, 0, 0, 1], 9883).into()));
+            assert_eq!(parse(&s.render()).unwrap().metrics_bind, s.metrics_bind);
+        } else {
+            let err = with_metrics.unwrap_err();
+            assert!(err.message.contains("`metrics` feature"), "{err}");
         }
     }
 

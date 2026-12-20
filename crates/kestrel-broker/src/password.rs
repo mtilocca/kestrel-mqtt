@@ -101,6 +101,31 @@ pub fn validate_username(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Are these parameters ones the broker accepts in a password file?
+/// (`kestrel admin passwd` checks before writing a hash the broker would
+/// refuse to load.)
+pub fn check_params(params: HashParams) -> Result<(), String> {
+    if params.memory_kib > MAX_MEMORY_KIB
+        || params.iterations > MAX_ITERATIONS
+        || params.parallelism > MAX_PARALLELISM
+    {
+        return Err(format!(
+            "Argon2 parameters too large (at most m={MAX_MEMORY_KIB},t={MAX_ITERATIONS},p={MAX_PARALLELISM})"
+        ));
+    }
+    Ok(())
+}
+
+/// The parameters written in a PHC string.
+fn params_of(phc: &str) -> Option<HashParams> {
+    let params = Params::try_from(&PasswordHash::new(phc).ok()?).ok()?;
+    Some(HashParams {
+        memory_kib: params.m_cost(),
+        iterations: params.t_cost(),
+        parallelism: params.p_cost(),
+    })
+}
+
 /// Checks a PHC string: Argon2id, parameters within bounds.
 fn validate_hash(phc: &str) -> Result<(), String> {
     let hash = PasswordHash::new(phc).map_err(|err| format!("not a PHC hash string ({err})"))?;
@@ -173,6 +198,23 @@ impl PasswordFile {
     /// Usernames, in file order.
     pub fn users(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|(user, _)| user.as_str())
+    }
+
+    /// The parameters most users' hashes have (`None` for an empty file):
+    /// what the dummy hash for unknown users should cost, so they take as
+    /// long as known ones.
+    #[must_use]
+    pub fn common_params(&self) -> Option<HashParams> {
+        let mut seen: Vec<(HashParams, usize)> = Vec::new();
+        for params in self.entries.iter().filter_map(|(_, phc)| params_of(phc)) {
+            match seen.iter_mut().find(|(p, _)| *p == params) {
+                Some((_, count)) => *count += 1,
+                None => seen.push((params, 1)),
+            }
+        }
+        seen.into_iter()
+            .max_by_key(|(_, count)| *count)
+            .map(|(params, _)| params)
     }
 
     /// Number of users.

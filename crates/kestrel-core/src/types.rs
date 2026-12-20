@@ -3,6 +3,7 @@
 //! **Contract (docs/10-phase-3-plan.md §3):** the fields and variants here are
 //! shared by both Phase 3 writers. Change them only by agreement.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -209,6 +210,8 @@ pub struct SessionRequest {
     /// The router records it as the session's owner and on everything the
     /// connection publishes and subscribes (ADR-044).
     pub principal: Principal,
+    /// The client's address, shown by `clients/list` (`None` in tests).
+    pub peer: Option<SocketAddr>,
 }
 
 impl Default for SessionRequest {
@@ -218,6 +221,7 @@ impl Default for SessionRequest {
             clean_start: true,
             expiry_secs: 0,
             principal: Principal::default(),
+            peer: None,
         }
     }
 }
@@ -298,6 +302,9 @@ pub enum DisconnectReason {
     /// The client doesn't read fast enough: its QoS 1/2 messages filled its
     /// outbox and its session queue (`0x97` Quota exceeded, ADR-032).
     QuotaExceeded,
+    /// An admin kicked the client or deleted its session
+    /// (`0x98` Administrative action, ADR-080).
+    AdministrativeAction,
 }
 
 #[cfg(test)]

@@ -185,6 +185,11 @@ impl AsyncClient {
     /// Publishes. QoS 0 returns once the packet is written; QoS 1/2 wait for
     /// PUBACK / PUBCOMP and return the server's reason code. Waits for room
     /// if too many messages are in flight.
+    ///
+    /// **Keep draining [`Messages`] meanwhile** if this client also
+    /// subscribes (in another task, or with `select!`): once 1,024 messages
+    /// wait there, the driver stops reading, the acknowledgement this call
+    /// waits for never arrives, and both sides wait for each other.
     pub async fn publish(&self, message: OutgoingMessage) -> Result<ReasonCode, ClientError> {
         self.request(|reply| Command::Publish(message, reply)).await
     }

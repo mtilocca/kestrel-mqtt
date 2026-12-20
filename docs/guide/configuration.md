@@ -73,6 +73,7 @@ share one address.
 | `[limits]` | connections, rates, packet and topic sizes, keep-alive, timeouts |
 | `[memory]` | broker-wide byte budgets and the `memory_target` warning |
 | `[outbox]`, `[sessions]`, `[retained]`, `[wills]` | per-client queues, persistent sessions, retained store, pending Wills |
+| `[sys]`, `[metrics]` | [monitoring](#monitoring): `$SYS` statistics and the Prometheus endpoint |
 | `[log]` | level and format (text or JSON on stderr) |
 | `[runtime]` | worker threads, shutdown grace period |
 
@@ -123,6 +124,30 @@ roles = ["admin"]          # built in: everything, $SYS included
   reload) stored and queued messages follow the new rules.
 - No user name is special: a user called `admin` gets nothing unless a rule
   gives it the role.
+
+## Monitoring
+
+**`$SYS` topics.** The broker publishes its statistics, retained, on
+`$SYS/kestrel/…` (`version`, `uptime_seconds`, `clients/connected`,
+`messages/received_total`, `memory/rss_bytes`, and so on: 17 topics) and
+refreshes them every `[sys] interval` (default `"10s"`, at least 1 s;
+`enabled = false` turns them off). Only users with the `admin` role, or an
+explicit rule such as `{ allow = "read", topic = "$SYS/kestrel/#" }`, can read
+them (`#` and `+` never match `$` topics). Nobody can publish there.
+
+**Prometheus.** Off unless you set `[metrics] bind`:
+
+```toml
+[metrics]
+bind = "127.0.0.1:9883"
+```
+
+`GET /metrics` then returns the same numbers in the Prometheus text format
+(`kestrel_clients_connected`, `kestrel_messages_sent_total`, …). There is no
+authentication: keep it on loopback or behind a firewall (the broker warns
+about any other address). The release binaries, `.deb` packages and Docker
+image include the endpoint; a build from source needs
+`cargo build --release --features metrics`.
 
 ## Reloading
 

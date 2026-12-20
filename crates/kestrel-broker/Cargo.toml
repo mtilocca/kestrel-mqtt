@@ -13,9 +13,16 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The Prometheus text endpoint (ADR-081). Off by default: most gateways
+# don't run a scraper.
+metrics = ["tokio/io-util"]
+
 [dependencies]
 kestrel-core.workspace = true
 kestrel-session.workspace = true
+# `$SYS` messages are built here (ADR-081).
+kestrel-topic.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time", "macros", "sync"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
 # `CancellationToken` for graceful shutdown (ADR-052).
@@ -42,7 +49,6 @@ getrandom = { workspace = true, features = ["std"] }
 # `test-util`: pausable clock for the backoff test.
 tokio = { workspace = true, features = ["test-util"] }
 kestrel-codec.workspace = true
-kestrel-topic.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 futures-util = { workspace = true, features = ["sink", "std"] }
 bytes = { workspace = true, features = ["std"] }

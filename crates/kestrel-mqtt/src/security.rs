@@ -23,7 +23,7 @@ use kestrel_broker::password::PasswordFile;
 use kestrel_broker::tls::{ClientAuth, TlsServer, TlsSettings};
 use kestrel_core::acl::{ADMIN_ROLE, Acl, AclRules, SharedAcl, UserRoles};
 
-use crate::config::Settings;
+use crate::config::{Settings, acl_from_toml};
 use crate::dev_credentials::{self, DevCredentials};
 
 /// Why the security setup failed: the config (exit 2) or the machine (exit 1).
@@ -58,6 +58,17 @@ pub struct Prepared {
     pub acl: Acl,
     /// Development credentials, when no certificate is configured.
     pub dev: Option<DevCredentials>,
+}
+
+impl Prepared {
+    /// Is the development password file the one in use? Then its generated
+    /// `admin` user has the `admin` role.
+    #[must_use]
+    pub fn dev_admin(&self) -> bool {
+        self.dev
+            .as_ref()
+            .is_some_and(|dev| self.password_file.as_ref() == Some(&dev.paths.password_file))
+    }
 }
 
 /// Whether [`prepare`] may create missing development credentials.
@@ -144,7 +155,16 @@ pub fn prepare(
     // ACL rules. The generated `admin` user gets the admin role only when the
     // generated password file is the one in use (ADR-059: no username is
     // special; an operator's own user called `admin` gets nothing for free).
-    let mut rules = s.acl.clone();
+    let mut rules = match &s.acl_file {
+        None => s.acl.clone(),
+        // `acl.file` (ADR-080): the whole ACL, read again on each reload.
+        Some(path) => {
+            let name = path.display().to_string();
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| SetupError::Config(format!("acl.file {name}: {e}")))?;
+            acl_from_toml(&name, &text).map_err(|e| SetupError::Config(e.to_string()))?
+        }
+    };
     if dev_passwd.is_some() && password_file == dev_passwd {
         grant_admin(&mut rules, dev_credentials::ADMIN_USER);
     }
@@ -178,7 +198,7 @@ pub fn prepare(
 }
 
 /// Adds `role admin` to `user`, merging with an existing entry.
-fn grant_admin(rules: &mut AclRules, user: &str) {
+pub(crate) fn grant_admin(rules: &mut AclRules, user: &str) {
     if let Some(entry) = rules.users.iter_mut().find(|u| u.username == user) {
         if !entry.roles.iter().any(|r| r == ADMIN_ROLE) {
             entry.roles.push(ADMIN_ROLE.to_owned());
@@ -204,7 +224,7 @@ pub struct Security {
 
 impl Security {
     /// Builds the objects from prepared material (startup).
-    pub fn start(settings: &Settings, prepared: Prepared) -> Result<Self, SetupError> {
+    pub fn start(settings: &Settings, prepared: &Prepared) -> Result<Self, SetupError> {
         let tls = TlsServer::new(&prepared.tls).map_err(|e| SetupError::Config(e.to_string()))?;
         let s = &settings.security;
         let authenticator = BrokerAuthenticator::new(
@@ -215,13 +235,18 @@ impl Security {
                 failure_backoff: s.failure_backoff,
                 failure_backoff_max: s.failure_backoff_max,
             },
-            prepared.passwords,
+            prepared.passwords.clone(),
         )
         .map_err(SetupError::Runtime)?;
         Ok(Self {
             tls: Arc::new(tls),
             authenticator: Arc::new(authenticator),
-            acl: Arc::new(SharedAcl::new(prepared.acl)),
+            // Compiled again from the same rules (`Acl` isn't `Clone`); it
+            // compiled a moment ago, so this can't fail.
+            acl: Arc::new(SharedAcl::new(
+                Acl::compile(prepared.rules.clone())
+                    .map_err(|e| SetupError::Config(format!("[acl]: {e}")))?,
+            )),
         })
     }
 

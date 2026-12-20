@@ -18,12 +18,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use kestrel_broker::Listener;
 use kestrel_broker::tls::TlsServer;
+use kestrel_broker::{AdminConfig, Listener};
 
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use crate::admin_backend::Backend;
 use crate::config::{self, Format, Level, Settings, Size, human};
 use crate::security::{self, Mode, Security, SetupError};
 
@@ -123,7 +124,12 @@ fn print_version() {
     // No optional cargo features yet; this line lists what the build can do.
     println!(
         "features: mqtt5, qos0-2, sessions (in memory), tls 1.2/1.3 (rustls + ring), \
-         mtls + crl, argon2id passwords, acl"
+         mtls + crl, argon2id passwords, acl, $SYS, $CONTROL admin{}",
+        if cfg!(feature = "metrics") {
+            ", prometheus metrics"
+        } else {
+            ""
+        }
     );
 }
 
@@ -266,6 +272,10 @@ fn warn_insecure(settings: &Settings, prepared: &security::Prepared) {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "the startup sequence reads top to bottom"
+)]
 async fn serve(settings: Settings, common: CommonArgs) -> ExitCode {
     // Signal handlers are installed *first*, before the security setup (dev
     // credentials and the dummy hash take a moment), so a SIGTERM arriving
@@ -319,17 +329,41 @@ async fn serve(settings: Settings, common: CommonArgs) -> ExitCode {
         acl_users = prepared.rules.users.len(),
         "security"
     );
-    let security = match Security::start(&settings, prepared) {
+    let started = Security::start(&settings, &prepared);
+    let security = match started {
         Ok(security) => security,
         Err(err) => return setup_failed(&err),
     };
+    // Reload and the admin commands share one object (ADR-080).
+    let reread = common.clone();
+    let backend = Arc::new(Backend::new(
+        security.clone(),
+        Box::new(move || self::settings(&reread)),
+        &settings,
+        &prepared,
+    ));
+    let metrics_bind = settings.metrics_bind;
     let mut config = settings.broker;
     // The same ACL `Arc` for connections and router (`serve_listeners`
     // hands `connection.authorizer` to the router): one check, every path.
     config.connection.authorizer = security.acl.clone();
     config.connection.authenticator = security.authenticator.clone();
+    config.admin = Some(AdminConfig {
+        backend: backend.clone(),
+        authenticator: security.authenticator.clone(),
+    });
+    #[cfg(feature = "metrics")]
+    if let Some(addr) = metrics_bind {
+        let Some(listener) = listen_metrics(addr).await else {
+            return ExitCode::FAILURE;
+        };
+        config.metrics = Some(listener);
+    }
+    // Without the feature the config refuses `metrics.bind`.
+    #[cfg(not(feature = "metrics"))]
+    let _ = metrics_bind;
 
-    if let Err(err) = watch_reload(common, security.clone()) {
+    if let Err(err) = watch_reload(backend) {
         error!(%err, "could not install the SIGHUP handler");
         return ExitCode::FAILURE;
     }
@@ -359,6 +393,23 @@ async fn serve(settings: Settings, common: CommonArgs) -> ExitCode {
     kestrel_broker::serve_listeners(listeners, config, shutdown).await;
     info!("Kestrel stopped");
     ExitCode::SUCCESS
+}
+
+/// Binds `metrics.bind`; `None` = it can't be (logged).
+#[cfg(feature = "metrics")]
+async fn listen_metrics(addr: SocketAddr) -> Option<Arc<tokio::net::TcpListener>> {
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            error!(%err, address = %addr, "could not listen (metrics)");
+            return None;
+        }
+    };
+    if !addr.ip().is_loopback() {
+        warn!(address = %addr, "metrics.bind: the statistics are readable by anyone who can reach this address (no authentication)");
+    }
+    info!(address = %addr, "Prometheus metrics on /metrics");
+    Some(Arc::new(listener))
 }
 
 /// Binds one configured listener address (ADR-070): `127.0.0.1:PORT` also
@@ -399,30 +450,17 @@ async fn listen(addr: SocketAddr, what: &'static str) -> Option<Vec<tokio::net::
 /// The config file is read again with the same flags; only those parts
 /// change (listeners, limits and budgets need a restart).
 #[cfg(unix)]
-fn watch_reload(common: CommonArgs, security: Security) -> std::io::Result<()> {
+fn watch_reload(backend: Arc<Backend>) -> std::io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut hangup = signal(SignalKind::hangup())?;
     tokio::spawn(async move {
         while hangup.recv().await.is_some() {
             info!("SIGHUP: reloading certificates, CRLs, password file and ACL");
-            let common = common.clone();
-            let security = security.clone();
+            let backend = Arc::clone(&backend);
             // Reading files and building the TLS config is blocking work:
             // keep it off the async threads.
-            let result = tokio::task::spawn_blocking(move || {
-                let settings = settings(&common).map_err(|e| SetupError::Config(e.to_string()))?;
-                let prepared = security::prepare(&settings, &env_var, Mode::Create)?;
-                let summary = (prepared.passwords.len(), prepared.rules.roles.len());
-                security.reload(prepared)?;
-                Ok::<_, SetupError>(summary)
-            })
-            .await;
-            match result {
-                Ok(Ok((users, roles))) => info!(
-                    password_users = users,
-                    acl_roles = roles,
-                    "reload done (listener, limits and budget changes need a restart)"
-                ),
+            match tokio::task::spawn_blocking(move || backend.reload_from_disk()).await {
+                Ok(Ok(())) => {} // logged by the backend
                 Ok(Err(err)) => {
                     error!(%err, "reload failed; the previous configuration stays in use");
                 }
@@ -436,7 +474,7 @@ fn watch_reload(common: CommonArgs, security: Security) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn watch_reload(_common: CommonArgs, _security: Security) -> std::io::Result<()> {
+fn watch_reload(_backend: Arc<Backend>) -> std::io::Result<()> {
     Ok(())
 }
 

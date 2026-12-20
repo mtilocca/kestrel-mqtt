@@ -26,7 +26,7 @@ use kestrel_session::{AuthDecision, AuthFuture, AuthRequest, Authenticator, for_
 use secrecy::{ExposeSecret, SecretSlice};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::limits::{LogEvery, LoginLimiter};
 use crate::password::{self, HashParams, PasswordFile};
@@ -72,10 +72,11 @@ pub struct BrokerAuthenticator {
     passwords: ArcSwap<PasswordFile>,
     /// "At most N Argon2 checks at once": bounds CPU and memory (19 MiB each).
     hashing: Arc<Semaphore>,
-    /// A real hash of a random password, with the default parameters.
-    /// Unknown users are checked against it, so they take as long as known
-    /// ones and a timing difference can't reveal which usernames exist.
-    dummy_hash: String,
+    /// A real hash of a random password, with the parameters most of the
+    /// file's hashes use. Unknown users are checked against it, so they take
+    /// as long as known ones and a timing difference can't reveal which
+    /// usernames exist.
+    dummy: ArcSwap<Dummy>,
     /// Failed-login throttling per (address, user), user and address.
     logins: LoginLimiter,
     /// At most one INFO line per username per 10 s for refusals.
@@ -85,26 +86,43 @@ pub struct BrokerAuthenticator {
     hashes: std::sync::atomic::AtomicUsize,
 }
 
+/// The dummy hash and the parameters it was made with.
+#[derive(Debug)]
+struct Dummy {
+    params: HashParams,
+    phc: String,
+}
+
+impl Dummy {
+    /// One Argon2 run.
+    fn new(params: HashParams) -> Result<Self, String> {
+        let mut random = [0u8; 32];
+        getrandom::fill(&mut random).map_err(|err| format!("no OS randomness: {err}"))?;
+        Ok(Self {
+            params,
+            phc: password::hash_password(&random, params)?,
+        })
+    }
+}
+
 /// How often one username may produce an INFO line about refused logins.
 const LOG_EVERY: Duration = Duration::from_secs(10);
 
 impl BrokerAuthenticator {
     /// Builds it; computes the dummy hash (one Argon2 run, ~50 ms).
     pub fn new(settings: AuthSettings, passwords: PasswordFile) -> Result<Self, String> {
-        Self::with_dummy_params(settings, passwords, HashParams::default())
+        let params = passwords.common_params().unwrap_or_default();
+        Self::with_dummy_params(settings, passwords, params)
     }
 
     /// [`new`](Self::new) with chosen dummy-hash parameters (tests use cheap
-    /// ones; they must match the parameters of the file's hashes for the
-    /// timing guarantee to hold).
+    /// ones for an empty file).
     pub fn with_dummy_params(
         settings: AuthSettings,
         passwords: PasswordFile,
         params: HashParams,
     ) -> Result<Self, String> {
-        let mut random = [0u8; 32];
-        getrandom::fill(&mut random).map_err(|err| format!("no OS randomness: {err}"))?;
-        let dummy_hash = password::hash_password(&random, params)?;
+        let dummy = Dummy::new(params)?;
         Ok(Self {
             hashing: Arc::new(Semaphore::new(settings.max_concurrent_hashes.max(1))),
             logins: LoginLimiter::new(settings.failure_backoff, settings.failure_backoff_max),
@@ -112,15 +130,51 @@ impl BrokerAuthenticator {
             #[cfg(test)]
             hashes: std::sync::atomic::AtomicUsize::new(0),
             passwords: ArcSwap::from_pointee(passwords),
-            dummy_hash,
+            dummy: ArcSwap::from_pointee(dummy),
             settings,
         })
     }
 
-    /// Swaps in a new password file (SIGHUP). Logins already being checked
-    /// finish against the old one.
+    /// Swaps in a new password file (SIGHUP, `$CONTROL`). Logins already
+    /// being checked finish against the old one. Blocking: it may run one
+    /// Argon2 hash, when the file's parameters changed.
     pub fn reload_passwords(&self, passwords: PasswordFile) {
+        if let Some(params) = passwords.common_params()
+            && params != self.dummy.load().params
+        {
+            match Dummy::new(params) {
+                Ok(dummy) => self.dummy.store(Arc::new(dummy)),
+                Err(err) => warn!(%err, "could not renew the dummy password hash"),
+            }
+        }
         self.passwords.store(Arc::new(passwords));
+    }
+
+    /// The user names in the password file in force, in file order.
+    #[must_use]
+    pub fn usernames(&self) -> Vec<String> {
+        self.passwords.load().users().map(str::to_owned).collect()
+    }
+
+    /// Is `user` in the password file now?
+    #[must_use]
+    pub fn has_user(&self, user: &str) -> bool {
+        self.passwords.load().get(user).is_some()
+    }
+
+    /// Hashes a new password with the default parameters, on a blocking
+    /// thread and behind the same semaphore as logins, so admin requests
+    /// can't add to the memory bound (ADR-080).
+    pub async fn hash_new_password(&self, password: SecretSlice<u8>) -> Option<String> {
+        let permit = Arc::clone(&self.hashing).acquire_owned().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let hash = password::hash_password(password.expose_secret(), HashParams::default());
+            drop(permit);
+            hash.ok()
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Users in the current password file.
@@ -134,7 +188,7 @@ impl BrokerAuthenticator {
     async fn check_password(&self, user: &str, password: SecretSlice<u8>) -> bool {
         let stored = self.passwords.load().get(user).map(str::to_owned);
         let known = stored.is_some();
-        let phc = stored.unwrap_or_else(|| self.dummy_hash.clone());
+        let phc = stored.unwrap_or_else(|| self.dummy.load().phc.clone());
         // Waits while N checks run. The connection's auth timeout bounds
         // the wait; if the semaphore were closed we'd simply refuse.
         let Ok(permit) = Arc::clone(&self.hashing).acquire_owned().await else {

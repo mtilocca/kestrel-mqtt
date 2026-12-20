@@ -1,4 +1,5 @@
 //! `kestrel admin passwd add|delete|list`: manage the password file (ADR-065).
+//! The other `admin` subcommands talk to a running broker: see `admin_remote`.
 //!
 //! ```text
 //!   kestrel admin passwd add sensor-7              # prompts twice, no echo
@@ -17,10 +18,12 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use kestrel_broker::files;
 use kestrel_broker::password::{self, HashParams, PasswordFile, validate_username};
 use secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroize;
 
+use super::admin_remote;
 use crate::config;
 use crate::dev_credentials;
 
@@ -36,6 +39,8 @@ enum AdminCommand {
     /// Manage users in the password file.
     #[command(subcommand)]
     Passwd(PasswdCommand),
+    #[command(flatten)]
+    Remote(admin_remote::RemoteCommand),
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -90,7 +95,10 @@ struct FileArgs {
     reason = "same shape as the other subcommands' `run`"
 )]
 pub fn run(args: AdminArgs) -> ExitCode {
-    let AdminCommand::Passwd(command) = args.what;
+    let command = match args.what {
+        AdminCommand::Passwd(command) => command,
+        AdminCommand::Remote(command) => return admin_remote::run(command),
+    };
     match passwd(command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -129,6 +137,8 @@ fn passwd(command: PasswdCommand) -> Result<(), String> {
                 iterations,
                 parallelism,
             };
+            // Don't write a hash the broker would refuse to load.
+            password::check_params(params)?;
             let hash = password::hash_password(password.expose_secret().as_bytes(), params)?;
             let existed = entries.get(&user).is_some();
             entries.insert(user.clone(), hash);
@@ -192,62 +202,13 @@ fn load_or_empty(path: &Path) -> Result<PasswordFile, String> {
     }
 }
 
-/// Writes `entries` to a new file next to `path` (mode 0600, created
-/// exclusively) and renames it over `path`: readers see the old file or
-/// the new one, never half of one.
-///
-/// If `path` exists, the new file gets its owner, group and mode first
-/// (`fchown` / `fchmod` on the open file, before the rename), so a
-/// `root:kestrel 0640` file stays readable by the broker (ADR-068). If that
-/// isn't allowed (not root, not the owner), nothing is changed.
+/// Replaces the file atomically, keeping its owner, group and mode.
 fn save(path: &Path, entries: &PasswordFile) -> Result<(), String> {
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .map_or_else(|| "passwd".into(), |n| n.to_string_lossy().into_owned());
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let original = std::fs::metadata(path).ok();
-    let result = options
-        .open(&tmp)
-        .and_then(|mut f| {
-            if let Some(meta) = &original {
-                keep_owner_and_mode(&f, meta)?;
-            }
-            f.write_all(entries.render().as_bytes())?;
-            f.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if let Err(err) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("can't write {}: {err}", path.display()));
-    }
-    Ok(())
+    files::replace(path, entries.render().as_bytes())
+        .map_err(|err| format!("can't write {}: {err}", path.display()))
 }
 
-/// Gives the open file `meta`'s owner, group and permission bits.
-#[cfg(unix)]
-fn keep_owner_and_mode(file: &std::fs::File, meta: &std::fs::Metadata) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    std::os::unix::fs::fchown(file, Some(meta.uid()), Some(meta.gid()))?;
-    file.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))
-}
-
-#[cfg(not(unix))]
-fn keep_owner_and_mode(_file: &std::fs::File, _meta: &std::fs::Metadata) -> std::io::Result<()> {
-    Ok(())
-}
-
-fn read_stdin_password() -> Result<SecretString, String> {
+pub(super) fn read_stdin_password() -> Result<SecretString, String> {
     let mut line = String::new();
     std::io::stdin()
         .lock()
@@ -261,7 +222,7 @@ fn read_stdin_password() -> Result<SecretString, String> {
 
 /// Asks twice on the terminal, without echo (`stty -echo`; no extra crate,
 /// no `unsafe`). Refuses when stdin isn't a terminal: use `--password-stdin`.
-fn prompt_password() -> Result<SecretString, String> {
+pub(super) fn prompt_password() -> Result<SecretString, String> {
     if !std::io::stdin().is_terminal() {
         return Err("stdin is not a terminal: pass the password with --password-stdin".into());
     }

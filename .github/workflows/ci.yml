@@ -27,7 +27,7 @@ jobs:
           tool: cargo-nextest
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: cargo nextest run --workspace
+      - run: cargo nextest run --workspace --all-features
       - run: cargo test --workspace --doc
 
   # kestrel-codec and kestrel-topic must stay `no_std + alloc` (ADR-014):
@@ -76,7 +76,7 @@ jobs:
       - name: Build the static musl binary
         run: |
           KESTREL_GIT_HASH="${GITHUB_SHA::12}" \
-            cargo build --release --locked -p kestrel-mqtt --target "$TARGET"
+            cargo build --release --locked -p kestrel-mqtt --features metrics --target "$TARGET"
           BIN="target/$TARGET/release/kestrel"
           file "$BIN"
           # A static binary has no dynamic loader: `ldd` must say so.

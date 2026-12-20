@@ -1825,6 +1825,127 @@ mark as *Superseded* instead.
   - **Q17 SDK targets:** ESP32-S3; STM32H753ZI (Nucleo), STM32U (Nucleo) and
     STM32F chips.
 
+### ADR-072 — Embedded SDK: adapter in `kestrel-client`, TLS with embedded-tls
+- **Context:** M5 (ADR-046, ADR-071): one client for STM32 and ESP32 boards
+  whose network stacks, HALs and embassy versions differ.
+- **Decision:**
+  - **Adapter:** feature `embedded` of `kestrel-client` (`no_std`):
+    `embedded::run` drives the core over two `embedded-io-async` halves with
+    `embassy-time` timers; the application is a `Handler` trait (events,
+    "I want to act", act). One read future lives until it completes, because
+    a TLS read is not cancel-safe. Reconnecting is the caller's loop (with
+    `Backoff`); the same `Client` resumes the session.
+  - **Core bounds** (Phase 5 minor 4): `publish` / `subscribe` return
+    `TransmitBufferFull`; zero limits are refused (`InvalidOptions`).
+  - **TLS:** `embedded-tls` (TLS 1.3) with its pure-Rust verifier, in
+    `sdk/common`, not in the published crate. Only server certificates signed
+    directly by the pinned CA are accepted (the verifier does not check an
+    intermediate's CA constraint). Expiry and revocation are not checked (no
+    clock). No CA configured = no connection; plain TCP is a Cargo feature
+    named `insecure-plain`.
+  - **Boards:** examples in `sdk/`, each its own workspace, outside the root
+    `cargo` and `cargo deny` runs; built by `.github/workflows/sdk.yml`.
+    STM32U: NUCLEO-U575ZI-Q (ST's ST67 reference board), with the third-party
+    `st67w611` driver in its T02 (embassy-net) mode, pinned git revisions and
+    nightly. STM32F: build target only.
+- **Consequences:** the broker's own dependency tree is unchanged by the
+  examples. The U575 example depends on unreleased code and may need
+  attention when embassy releases the new network stack.
+
+### ADR-080 — `$CONTROL` in the broker: where it is handled and what is refused
+- **Context:** ADR-071 and `kestrel_broker::control` fix the wire contract.
+  Left open: where the commands run, and what happens to every other way a
+  `$CONTROL` topic can arrive.
+- **Decision:**
+  - The **connection** recognises `$CONTROL` after topic-alias resolution and
+    never hands it to the router. `kestrel_session::ControlHandler` is the
+    seam (like `Authenticator`); `kestrel_broker::admin` implements the
+    commands; what needs the config file (users, ACL, reload) is behind
+    `AdminBackend`, implemented by `kestrel broker`. The router drops
+    `$CONTROL` / `$SYS` publishes and Wills too (second lock).
+  - **Who:** ACL `write` on the command topic, else `0x87`. In addition,
+    anonymous clients are always refused, and a password user deleted from
+    the file is refused even while still connected.
+  - **Refusals** (in PUBACK / PUBREC; QoS 0 dropped; nothing runs): `0x87`
+    as above; `0x90` for a `$CONTROL` topic outside `$CONTROL/kestrel/v1/`;
+    `0x83` when the Response Topic isn't exactly the requester's
+    `reply_topic`.
+  - **Odd spellings:** the RETAIN flag is ignored (the command runs, nothing
+    is stored); topic aliases work as for any topic; QoS 2 runs once, on the
+    first PUBLISH; a shared subscription to `$CONTROL` never receives
+    anything; a Will on `$CONTROL` or `$SYS` is refused with CONNACK `0x87`.
+  - **Reply:** acknowledged first, then run, then one QoS 0 PUBLISH written
+    straight to the requesting connection with its Correlation Data. It does
+    not go through the router, so it needs no subscription and nobody else
+    can get it. A connection runs one command at a time.
+  - **Size:** a list page that exceeds the client's Maximum Packet Size (or
+    `limits.max_packet_size`) is halved until it fits, with `next` set; a
+    reply that can't be split becomes a small `internal` error.
+  - **Lists** are sorted by client id / user name, `after` is exclusive,
+    limit 0 is `bad_request`, above `MAX_PAGE` it is capped.
+  - **Kick / delete:** DISCONNECT `0x98`. A kick keeps the session and the
+    Will follows the usual rules (a client leaves the list once its
+    connection has closed, up to 1 s later). `sessions/delete` ends the
+    session, so its Will is published even if delayed.
+  - **Safety:** you can't delete the user you are logged in as (so the last
+    admin stays), and `acl/set` refuses an ACL that removes your own right to
+    call it. New passwords are 1 to 1024 bytes, hashed with the default
+    parameters under `auth.max_concurrent_hashes`.
+  - **Audit:** one INFO line "admin change" per changing command (principal,
+    command, target, error code). Payloads are never logged; JSON errors
+    report only line and column, as serde's message can quote the input.
+- **Consequences:** a deleted or re-passworded user's existing connections
+  stay until kicked. Changing the development `admin` password leaves
+  `<state_dir>/admin-password` stale (WARN). With the systemd unit,
+  `/etc/kestrel` is read-only: files edited over `$CONTROL` must live under
+  `/var/lib/kestrel`, else the answer is `read_only`.
+
+### ADR-081 — `$SYS`, statistics and Prometheus
+- **Decision:**
+  - **One snapshot** (`Stats`) from atomic counters: packets and bytes are
+    counted in the codec, sizes are copied out by the router after each
+    command. `memory_rss_bytes` is `VmRSS` from `/proc/self/status` (0
+    elsewhere: anything else needs `unsafe` or a crate).
+  - **`$SYS`:** 17 retained QoS 0 messages at start and every `sys.interval`.
+    The router keeps them apart from the retained store, so they neither use
+    nor are refused by `[retained]` limits and aren't in `retained_count`.
+    Reading follows the ACL (`+` / `#` never match `$`-topics). No rule lets a
+    client publish to `$SYS`, admins included.
+  - **Definitions:** `clients_refused_total` = closed before a successful
+    CONNACK (limits, rate, TLS handshake, login, protocol; a
+    `kestrel health` probe without credentials counts);
+    `messages_denied_total` = publishes, deliveries and Wills refused;
+    `messages_dropped_total` = queue / budget drops, write discards, expiry.
+  - **Metrics:** Cargo feature `metrics`, **not** in default builds;
+    `metrics.bind` absent = off, and set without the feature is a config
+    error. Hand-written `GET /metrics`: 4 requests at once, 4 KiB, 5 s. No
+    authentication; a non-loopback bind is a WARN. Names are `kestrel_` +
+    topic with `_`, plus `kestrel_build_info{version}`.
+- **Consequences:** release artifacts need `--features metrics` if they
+  should offer the endpoint (not changed here).
+
+### ADR-082 — `acl.file`, one reload path, Phase 6 minors
+- **Decision:**
+  - **`acl.file`** holds the `[acl]` keys without the prefix
+    (`anonymous_roles`, `[[role]]`, `[[user]]`). It excludes inline ACL keys
+    and must exist. `acl/set` turns the JSON into that file text, parses it
+    with the same code as a load, then writes atomically and swaps. The
+    development `admin` grant is added on top, as for an inline ACL.
+  - **Reload:** SIGHUP and `reload` are one function behind one lock, shared
+    with user and ACL changes.
+  - **`[auth]` on reload** (docs/14 §7b): still needs a restart, but the
+    reload now warns which changed keys were not applied.
+  - **State directory** re-checked at every start and reload with development
+    credentials: group/other-writable is refused, readable is a WARN;
+    `dev-ca-key.pem`, `passwd`, `admin-password` may not be readable by
+    others or group-writable.
+  - **Dummy hash** uses the parameters most users' hashes have, renewed on
+    reload; `admin passwd` refuses parameters the broker wouldn't load. A file
+    mixing parameters still differs in timing for the minority.
+  - Still open: shared name space for certificate and password users; all
+    anonymous clients share one session owner.
+
+
 ---
 
 ## Open questions (to answer when we reach the phase)

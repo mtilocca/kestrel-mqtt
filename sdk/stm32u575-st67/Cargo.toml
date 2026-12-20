@@ -1,0 +1,46 @@
+# NUCLEO-U575ZI-Q + X-NUCLEO-67W61M1 (ST67W611M1 Wi-Fi module, "T02"
+# firmware: the STM32 runs TCP/IP). Its own workspace, toolchain and target.
+[workspace]
+
+[package]
+name = "kestrel-stm32u575-st67"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[features]
+insecure-plain = ["kestrel-sdk/insecure-plain"]
+
+# The ST67 driver's T02 mode is not on crates.io: it needs the not yet
+# released (xarxa based) embassy-net, so every embassy crate comes from the
+# git revision the driver pins. Third party, early code (leftger/st67w611).
+[dependencies]
+kestrel-sdk = { path = "../common" }
+st67w611 = { git = "https://github.com/leftger/st67w611", tag = "v0.2.0", default-features = false, features = ["mission-t02", "defmt"] }
+embassy-executor = { git = "https://github.com/embassy-rs/embassy", rev = "398bd5540a95ebbc478baf6ae6eddb00ae821ced", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-time = { git = "https://github.com/embassy-rs/embassy", rev = "398bd5540a95ebbc478baf6ae6eddb00ae821ced", features = ["defmt", "tick-hz-32_768"] }
+embassy-sync = { git = "https://github.com/embassy-rs/embassy", rev = "398bd5540a95ebbc478baf6ae6eddb00ae821ced" }
+# Change the chip feature for another STM32U5 Nucleo (and check the pins).
+embassy-stm32 = { git = "https://github.com/embassy-rs/embassy", rev = "398bd5540a95ebbc478baf6ae6eddb00ae821ced", features = ["stm32u575zi", "time-driver-any", "memory-x", "exti", "defmt"] }
+embassy-net = { git = "https://github.com/embassy-rs/embassy", rev = "398bd5540a95ebbc478baf6ae6eddb00ae821ced", features = ["defmt", "medium-ethernet", "ipv4", "tcp", "dhcpv4"] }
+embedded-hal = "1"
+embedded-hal-async = "1"
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+defmt = "1"
+defmt-rtt = "1"
+panic-probe = { version = "1", features = ["print-defmt"] }
+static_cell = "2"
+emballoc = "0.3"
+
+# Anything asking crates.io for the time driver gets the same git copy.
+[patch.crates-io]
+embassy-time = { git = "https://github.com/embassy-rs/embassy", rev = "398bd5540a95ebbc478baf6ae6eddb00ae821ced" }
+embassy-time-driver = { git = "https://github.com/embassy-rs/embassy", rev = "398bd5540a95ebbc478baf6ae6eddb00ae821ced" }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = 2
