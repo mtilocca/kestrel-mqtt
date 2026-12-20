@@ -2323,6 +2323,23 @@ mark as *Superseded* instead.
   Mosquitto with its checks off", which favours Mosquitto where checks cost
   time; that is stated next to the numbers rather than hidden by tuning.
 
+### ADR-094 — MSRV raised from 1.88 to 1.90 (redb)
+- **Context:** the CI `msrv` job failed on the 0.2.0 branch: `redb` 5.0.1, the
+  database behind persistence (ADR-084, ADR-086), declares `rust-version =
+  1.90`. Every `redb` release since 3.0 needs 1.89 or newer; only the old 2.x
+  line (a different API) would build on 1.88.
+- **Decision:** raise the minimum supported Rust version to **1.90**, the case
+  ADR-069 allows ("raised only when a dependency or a security fix requires
+  it"). `Cargo.toml` (`rust-version`), the CI `msrv` job (`cargo +1.90 check`)
+  and the README badge and build line say 1.90.
+- **Alternatives:** pinning `redb` 2.x (a rewrite of the storage code against
+  an older API, with an unsupported line) or making persistence optional in
+  the MSRV job (the MSRV would then not describe the real binary).
+- **Consequences:** building from source needs Rust 1.90 (September 2025) or
+  newer. The released binaries, `.deb` packages and Docker image are not
+  affected, and the `no_std` crates are unchanged. The MSRV stays a dependency
+  decision: it moves again only when a dependency requires it.
+
 ---
 
 ## Open questions (to answer when we reach the phase)
@@ -2344,5 +2361,5 @@ These are **deliberately not assumed**. I'll ask you about each when we get ther
 | ~~Q11~~ | ~~Logging target on device~~ | — | **Closed:** stderr only, text or JSON (ADR-051). |
 | ~~Q12~~ | ~~Project name availability~~ | — | **Closed:** `kestrel-*` crates free except `kestrel-cli`; binary crate published as `kestrel-mqtt` (ADR-069). |
 | ~~Q15~~ | ~~Registries~~ | — | **Closed for 0.1.0:** GHCR only; APT repository at 1.0 (ADR-069). |
-| ~~Q16~~ | ~~MSRV~~ | — | **Closed:** 1.88, raised only when a dependency or security fix requires it (ADR-069). |
+| ~~Q16~~ | ~~MSRV~~ | — | **Closed:** raised only when a dependency or security fix requires it (ADR-069); now 1.90 for redb (ADR-094). |
 | ~~Q17~~ | ~~First SDK boards~~ | — | **Closed:** ESP32-S3, STM32 F / H753 / U (ADR-071). |

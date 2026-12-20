@@ -42,15 +42,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p kestrel-codec -p kestrel-topic -p kestrel-client --target thumbv7em-none-eabihf
 
-  # The minimum supported Rust version (ADR-056: 1.88, for the `time`
-  # security fix). `cargo +1.88` overrides rust-toolchain.toml's "stable".
+  # The minimum supported Rust version (ADR-094: 1.90, because redb needs it;
+  # it was 1.88 for the `time` security fix, ADR-056). `cargo +1.90` overrides
+  # rust-toolchain.toml's "stable".
   msrv:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88
+      - uses: dtolnay/rust-toolchain@1.90
       - uses: Swatinem/rust-cache@v2
-      - run: cargo +1.88 check --workspace --all-targets --locked
+      - run: cargo +1.90 check --workspace --all-targets --locked
 
   deny:
     runs-on: ubuntu-latest

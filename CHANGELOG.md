@@ -16,7 +16,8 @@ comes with a load generator, and the embedded client gets a preview SDK.
 Upgrading from 0.1.0: nothing in your configuration needs to change.
 Persistence is on by default and creates `kestrel.redb` in the state
 directory; set `[persistence] enabled = false` to keep the 0.1.0 behaviour.
-WebSockets and bridging to cloud brokers move to 0.3.0.
+WebSockets and bridging to cloud brokers move to 0.3.0. Building from source
+now needs Rust 1.90 (the persistence database requires it, ADR-094).
 
 ### Added
 

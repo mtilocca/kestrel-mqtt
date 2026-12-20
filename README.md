@@ -12,7 +12,7 @@
   <a href="https://crates.io/crates/kestrel-mqtt"><img alt="crates.io" src="https://img.shields.io/crates/v/kestrel-mqtt?logo=rust"></a>
   <a href="https://docs.rs/kestrel-client"><img alt="docs.rs" src="https://img.shields.io/docsrs/kestrel-client?label=docs.rs"></a>
   <a href="#license"><img alt="license: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
-  <img alt="rust 1.88+ (edition 2024)" src="https://img.shields.io/badge/rust-1.88%2B%20%C2%B7%20edition%202024-orange?logo=rust">
+  <img alt="rust 1.90+ (edition 2024)" src="https://img.shields.io/badge/rust-1.90%2B%20%C2%B7%20edition%202024-orange?logo=rust">
   <img alt="MQTT 5.0" src="https://img.shields.io/badge/MQTT-5.0-660066?logo=mqtt">
   <img alt="unsafe forbidden" src="https://img.shields.io/badge/unsafe-forbidden-success">
   <br>
@@ -113,7 +113,7 @@ take the device down and where the code has to be memory-safe and auditable.
 | Any Linux | static binary: `kestrel-0.2.0-<target>.tar.gz` ([releases](https://github.com/mtilocca/kestrel-mqtt/releases); x86_64, aarch64, armv7) |
 | Docker | `docker pull ghcr.io/mtilocca/kestrel-mqtt:0.2.0` (amd64, arm64, arm/v7) |
 | Rust toolchain (Linux, macOS) | `cargo install kestrel-mqtt` |
-| From source | `git clone https://github.com/mtilocca/kestrel-mqtt.git && cd kestrel-mqtt && cargo build --release -p kestrel-mqtt` (Rust 1.88+) |
+| From source | `git clone https://github.com/mtilocca/kestrel-mqtt.git && cd kestrel-mqtt && cargo build --release -p kestrel-mqtt` (Rust 1.90+) |
 
 Every release file is signed: see
 [verifying a download](docs/guide/security.md#verifying-a-download).
